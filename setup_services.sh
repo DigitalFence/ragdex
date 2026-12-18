@@ -108,9 +108,11 @@ if [ -f "$ARCH_LIB" ]; then
     if [[ "$(basename "${ragdex_python:-none}")" == python* ]] && ! is_native_python "$ragdex_python"; then
         echo -e "${RED}✗${NC} Ragdex is installed on an Intel (x86_64) Python: $ragdex_python"
         echo "This needs Rosetta and cannot use the GPU. Reinstall with a native Python:"
-        echo "  /opt/homebrew/bin/brew install uv"
-        echo "  uv venv --python /opt/homebrew/bin/python3.13 ~/ragdex_env"
-        echo "  uv pip install --python ~/ragdex_env/bin/python ragdex"
+        # A bare 'uv' may resolve to an Intel /usr/local/bin/uv that runs under Rosetta
+        native_uv=$(find_native_uv || echo /opt/homebrew/bin/uv)
+        echo "  /opt/homebrew/bin/brew install uv python@3.11"
+        echo "  $native_uv venv --python /opt/homebrew/bin/python3.11 ~/ragdex_env"
+        echo "  $native_uv pip install --python ~/ragdex_env/bin/python ragdex"
         exit 1
     fi
 else
@@ -120,7 +122,7 @@ fi
 
 # Configure paths - Priority: CLI args > env vars > interactive prompts > defaults
 echo ""
-echo "${BLUE}📁 Configuring paths...${NC}"
+echo -e "${BLUE}📁 Configuring paths...${NC}"
 echo ""
 
 # Documents path
@@ -188,7 +190,7 @@ LAUNCH_AGENT_PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:
 
 # Show configuration summary
 echo ""
-echo "${BLUE}📋 Configuration Summary:${NC}"
+echo -e "${BLUE}📋 Configuration Summary:${NC}"
 echo "   Documents: $DOCS_PATH"
 echo "   Database:  $DB_PATH"
 echo "   Logs:      $LOGS_PATH"
@@ -206,7 +208,7 @@ fi
 
 # Optional: Check for Calibre
 echo ""
-echo "${BLUE}📚 Optional: Enhanced Ebook Support${NC}"
+echo -e "${BLUE}📚 Optional: Enhanced Ebook Support${NC}"
 echo ""
 
 if command -v ebook-convert &> /dev/null; then
@@ -464,7 +466,7 @@ fi
 if launchctl list | grep -q com.ragdex.webmonitor; then
     echo -e "${GREEN}✓${NC} Web monitor service is running"
     echo ""
-    echo "🌐 Web interface available at: ${YELLOW}http://localhost:8888${NC}"
+    echo -e "🌐 Web interface available at: ${YELLOW}http://localhost:8888${NC}"
 else
     echo -e "${RED}✗${NC} Web monitor service failed to start"
 fi
@@ -497,12 +499,12 @@ echo "   source $CONFIG_FILE"
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
-echo "🤖 ${BLUE}Claude Desktop Configuration${NC}"
+echo -e "🤖 ${BLUE}Claude Desktop Configuration${NC}"
 echo ""
 echo "Add this to your Claude Desktop configuration file:"
-echo "   ${YELLOW}~/Library/Application Support/Claude/claude_desktop_config.json${NC}"
+echo -e "   ${YELLOW}~/Library/Application Support/Claude/claude_desktop_config.json${NC}"
 echo ""
-echo "${GREEN}────────────────────────────────────────────────────${NC}"
+echo -e "${GREEN}────────────────────────────────────────────────────${NC}"
 cat << EOF
 {
   "mcpServers": {
@@ -519,7 +521,7 @@ cat << EOF
   }
 }
 EOF
-echo "${GREEN}────────────────────────────────────────────────────${NC}"
+echo -e "${GREEN}────────────────────────────────────────────────────${NC}"
 echo ""
 echo "📌 Note: If you have other MCP servers configured, merge this"
 echo "   'ragdex' section into your existing mcpServers object."
