@@ -63,9 +63,9 @@ jobs:
         uv run python -m build
 
     - name: Check package with twine
-      run: |
-        uv pip install twine
-        uv run python -m twine check dist/*
+      # Run twine in its own environment: the project's dependencies pin an
+      # older 'packaging' than current twine can import.
+      run: uvx twine check dist/*
 
     - name: List package contents
       run: |
