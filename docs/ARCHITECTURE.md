@@ -197,6 +197,11 @@ graph TD
 - Uses `SharedRAG.search()` method
 - Embedding generation via HuggingFace transformers
 - ChromaDB similarity search with optional metadata filtering
+- A `book` argument is matched against the paths in `book_index.json`; every
+  match is passed to ChromaDB as a `rel_path` filter, so the search is
+  restricted to those books before ranking. A name that matches several files
+  searches all of them
+- A `folder` argument is still applied after the search, to the top results
 - Results include chunk text, source book, page numbers
 
 #### 2. `list_books` Tool Flow
@@ -482,60 +487,20 @@ graph TD
 - Prevents timeout on first real query
 - Returns performance metrics
 
-#### 15. `find_unindexed` Tool Flow
+#### 15. `book_pages` Tool Flow
 ```mermaid
 graph TD
-    START[find_unindexed request] --> SCAN_DIR[Scan books directory: for supported formats]
-    SCAN_DIR --> LOAD_INDEX[Load book_index.json]
-    LOAD_INDEX --> COMPARE[Compare file lists]
-    COMPARE --> FILTER_NEW[Filter unindexed files]
-    FILTER_NEW --> CHECK_FAILED[Check against failed_pdfs.json]
-    CHECK_FAILED --> CATEGORIZE[Categorize: New, Modified, Failed]
-    CATEGORIZE --> FORMAT_LIST[Format with file sizes: and modification times]
-    FORMAT_LIST --> RESPONSE[Return unindexed list]
-```
-
-**Internal Implementation:**
-- Uses `os.walk()` for directory scanning
-- MD5 hash comparison for modifications
-- Returns actionable file list
-
-#### 16. `reindex_book` Tool Flow
-```mermaid
-graph TD
-    START[reindex_book request] --> PARAM[Parse book_name]
-    PARAM --> FIND_BOOK[Find book in index]
+    START[book_pages request] --> PARAM[Parse book_pattern]
+    PARAM --> FIND_BOOK[Match books in book_index.json]
     FIND_BOOK --> FOUND{Found?}
     FOUND -->|No| ERROR[Return error]
-    FOUND -->|Yes| REMOVE_CHUNKS[Delete chunks from ChromaDB: by metadata filter]
-    REMOVE_CHUNKS --> REMOVE_INDEX[Remove from book_index.json]
-    REMOVE_INDEX --> PROCESS_DOC[Process document again]
-    PROCESS_DOC --> CHUNK[Chunk text]
-    CHUNK --> EMBED[Generate embeddings]
-    EMBED --> STORE[Store in ChromaDB]
-    STORE --> UPDATE_INDEX[Update book_index.json]
-    UPDATE_INDEX --> RESPONSE[Return reindex status]
+    FOUND -->|Yes| QUERY[Read page metadata: from ChromaDB]
+    QUERY --> RESPONSE[Return page range: and chunk counts]
 ```
 
 **Internal Implementation:**
-- Full cleanup before reindexing
-- Uses same pipeline as initial indexing
-- Preserves document categorization
-
-#### 17. `clear_failed` Tool Flow
-```mermaid
-graph TD
-    START[clear_failed request] --> BACKUP[Backup failed_pdfs.json]
-    BACKUP --> CLEAR[Clear failed list]
-    CLEAR --> SAVE[Save empty failed_pdfs.json]
-    SAVE --> COUNT[Count cleared entries]
-    COUNT --> RESPONSE[Return clear status]
-```
-
-**Internal Implementation:**
-- Creates timestamped backup
-- Resets failed tracking
-- Allows retry of previously failed documents
+- Uses `SharedRAG.get_book_pages()`
+- Reports which pages of a book have indexed text
 
 ## Component Details
 
@@ -544,7 +509,9 @@ graph TD
 - **Purpose**: Main entry point for Claude Desktop integration
 - **Features**:
   - Lazy initialization (< 1 second startup)
-  - 17 tools for document interaction
+  - 15 tools for document interaction
+  - Reloads `book_index.json` when the indexer rewrites it, so books indexed
+    after the server started appear in stats, listings and book search
   - 5 prompt templates for common workflows
   - 4 dynamic resources for real-time information
   - Capability advertisement in initialize response
@@ -597,13 +564,22 @@ graph LR
 ### Web Dashboard
 - **Location**: `src/personal_doc_library/monitoring/monitor_web_enhanced.py`
 - **Purpose**: Real-time monitoring interface
-- **URL**: http://localhost:8888
+- **URL**: http://localhost:8888 (`/#failed` and `/#low-text` open on those views)
 - **Features**:
-  - Library statistics
-  - Search interface with Enter key support
-  - Document browsing
-  - Failed document management
-  - Lock status monitoring
+  - Status pill and totals: documents indexed, passages, waiting, low text, failed
+  - Indexing panel, shown while indexing: overall progress, the current file,
+    stage, batch, pages, passages so far, this run's indexed and failed
+    counts, and the index lock; pause and resume
+  - Indexed tab: live filter by title or folder, sortable columns
+  - Low text flag for PDFs that yielded far less text than their size implies
+    (likely scans), with a filter and an OCR action
+  - Failed tab: documents grouped by plain-language reason, with Retry, Skip
+    and OCR actions
+  - Warning when the index lock is held by a process that is no longer running
+  - Follows the system light or dark appearance
+- **Data**: reads `book_index.json`, `failed_pdfs.json`, `index_status.json`
+  and `indexing_progress.json` from the database directory; it does not load
+  the embedding model or open ChromaDB
 
 ## Data Flow
 

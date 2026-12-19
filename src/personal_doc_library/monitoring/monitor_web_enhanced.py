@@ -207,7 +207,10 @@ HTML_TEMPLATE = """
         .now-head strong { font-size: 14px; }
         .bar { height: 8px; background: var(--line-soft); border-radius: 999px; overflow: hidden; margin: 10px 0; }
         .bar > div { height: 100%; width: 0; background: var(--accent); border-radius: 999px; transition: width 0.4s ease; }
-        .now-file { overflow-wrap: anywhere; }
+        .now-file { overflow-wrap: anywhere; font-weight: 550; }
+        .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 20px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+        .facts dt { color: var(--muted); font-size: 12px; }
+        .facts dd { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
         .muted { color: var(--muted); }
         .small { font-size: 12px; }
 
@@ -260,6 +263,9 @@ HTML_TEMPLATE = """
         .group-head { padding: 12px 16px 6px; font-weight: 650; font-size: 13px; }
         .group-head .count { color: var(--muted); font-weight: 500; margin-left: 4px; }
         .group-help { padding: 0 16px 8px; color: var(--muted); font-size: 12px; }
+        .failed-table { table-layout: fixed; }
+        .failed-table td.when { width: 190px; }
+        .failed-table td.actions { width: 250px; }
         .err { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 
         .pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-top: 1px solid var(--line); flex-wrap: wrap; }
@@ -302,7 +308,7 @@ HTML_TEMPLATE = """
         </div>
         <div class="bar"><div id="progress-fill"></div></div>
         <div class="now-file" id="now-file"></div>
-        <div class="muted small" id="now-stage"></div>
+        <dl class="facts" id="now-facts"></dl>
     </section>
 
     <section class="panel">
@@ -409,41 +415,62 @@ HTML_TEMPLATE = """
 
             const showNow = mode === 'indexing' || mode === 'paused';
             $('now-panel').hidden = !showNow;
-            if (showNow) renderNow(mode, details);
+            if (showNow) renderNow(mode, data);
             if (wasIndexing && !state.indexing) { updateStats(); loadBooks(); }
         }).catch(() => { $('offline-notice').hidden = false; });
     }
 
-    function renderNow(mode, details) {
+    function renderNow(mode, data) {
+        const details = data.details || {};
+        const facts = [];
         let percent = 0, title = mode === 'paused' ? 'Paused' : 'Indexing', detail = '';
+
         if (details.progress) {
             const parts = String(details.progress).split('/').map(n => parseInt(n, 10));
             const current = parts[0] || 0, total = parts[1] || 0;
             percent = total > 0 ? current / total * 100 : 0;
             title += ' document ' + fmt(current) + ' of ' + fmt(total);
             detail = fmt(Math.max(total - current, 0)) + ' to go';
+            facts.push(['Overall progress', Math.round(percent) + '% (' + fmt(current) + ' of ' + fmt(total) + ')']);
         }
+        if (details.success !== undefined || details.failed !== undefined) {
+            facts.push(['This run', fmt(details.success || 0) + ' indexed, ' + fmt(details.failed || 0) + ' failed']);
+        }
+        if (details.stage) facts.push(['Stage', STAGE_LABELS[details.stage] || details.stage]);
+
         const batch = new RegExp('Batch ([0-9]+)/([0-9]+)').exec(details.current_batch || '');
-        let stage = STAGE_LABELS[details.stage] || '';
         if (batch) {
             const done = parseInt(batch[1], 10), all = parseInt(batch[2], 10);
-            stage += ' (' + Math.round(all > 0 ? done / all * 100 : 0) + '% of this document)';
-            if (!details.progress) percent = all > 0 ? done / all * 100 : 0;
+            const batchPercent = all > 0 ? done / all * 100 : 0;
+            facts.push(['This document', 'Batch ' + fmt(done) + ' of ' + fmt(all) + ' (' + Math.round(batchPercent) + '%)']);
+            if (!details.progress) percent = batchPercent;
+        } else if (details.current_batch) {
+            facts.push(['This document', String(details.current_batch)]);
         }
-        const facts = [];
-        if (stage) facts.push(stage);
-        if (details.total_pages) facts.push(fmt(details.total_pages) + ' pages');
-        if (details.chunks_generated) facts.push(fmt(details.chunks_generated) + ' passages so far');
+        if (details.total_pages) facts.push(['Pages', fmt(details.total_pages)]);
+        if (details.chunks_generated !== undefined && details.chunks_generated !== null) {
+            facts.push(['Passages so far', fmt(details.chunks_generated)]);
+        }
+        if (details.last_run) facts.push(['Last run', when(details.last_run)]);
+        if (details.indexed !== undefined) facts.push(['Files indexed', fmt(details.indexed)]);
+        if (state.lock && state.lock.exists) {
+            facts.push(['Index lock', 'Held by PID ' + (state.lock.pid || 'unknown') + ' for ' +
+                Math.round(state.lock.age_minutes || 0) + ' min' + (state.lock.stale ? ' (stale)' : '')]);
+        } else if (state.lock) {
+            facts.push(['Index lock', 'Not held']);
+        }
+        if (data.timestamp) facts.push(['Status updated', when(data.timestamp)]);
 
         $('now-title').textContent = title;
         $('now-detail').textContent = detail;
         $('progress-fill').style.width = Math.min(percent, 100) + '%';
         $('now-file').textContent = details.current_file || '';
-        $('now-stage').textContent = facts.join(' · ');
+        $('now-facts').innerHTML = facts.map(f => '<div><dt>' + esc(f[0]) + '</dt><dd>' + esc(f[1]) + '</dd></div>').join('');
     }
 
     function updateLock() {
         getJSON('/api/lock-status').then(lock => {
+            state.lock = lock;
             const notice = $('lock-notice');
             if (lock.exists && lock.stale) {
                 notice.hidden = false;
@@ -561,7 +588,7 @@ HTML_TEMPLATE = """
         ordered.forEach(([reason, group]) => {
             html += '<div class="group-head">' + esc(reason) + '<span class="count">' + fmt(group.items.length) + '</span></div>';
             if (group.help) html += '<div class="group-help">' + esc(group.help) + '</div>';
-            html += '<div class="table-wrap"><table><tbody>';
+            html += '<div class="table-wrap"><table class="failed-table"><tbody>';
             group.items.sort((a, b) => a[0].localeCompare(b[0])).forEach(([path, info]) => {
                 const parts = splitPath(path);
                 const skipped = info.error === 'Skipped by user';
@@ -570,7 +597,7 @@ HTML_TEMPLATE = """
                     '<td><div class="doc-name">' + esc(parts.name) + '</div>' +
                         (parts.folder ? '<div class="doc-folder">' + esc(parts.folder) + '</div>' : '') +
                         '<div class="err" title="' + esc(info.error) + '">' + esc(String(info.error_short || info.error || '').slice(0, 160)) + '</div></td>' +
-                    '<td class="nowrap muted">' + (date ? esc(when(date)) : '') + '</td>' +
+                    '<td class="when nowrap muted">' + (date ? esc(when(date)) : '') + '</td>' +
                     '<td class="actions">' +
                         '<button class="btn small" data-action="retry" data-path="' + esc(path) + '">Retry</button>' +
                         (skipped ? '' : '<button class="btn small" data-action="skip" data-path="' + esc(path) + '">Skip</button>') +
@@ -671,7 +698,7 @@ HTML_TEMPLATE = """
     updateStatus(); updateStats(); updateLock();
     setInterval(updateStatus, 2000);
     setInterval(updateStats, 10000);
-    setInterval(updateLock, 10000);
+    setInterval(updateLock, 5000);
     setInterval(() => {
         if (!state.indexing) return;
         if (state.tab === 'indexed' && !state.search && !state.thinOnly) loadBooks();

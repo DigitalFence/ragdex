@@ -59,16 +59,32 @@
 </td>
 <td width="50%">
 
-#### 🎨 Beautiful Web Dashboard
+#### 🎨 Web Dashboard
 - **Real-time monitoring** at `localhost:8888`
-- **Indexing progress tracking**
-- **Document & email statistics**
-- **Failed document management**
-- **Search interface with filters**
+- **Indexing progress** with per-document detail
+- **Library totals**, including documents still waiting
+- **Low-text flag** for scanned PDFs that need OCR
+- **Failed documents** grouped by reason, with retry, skip and OCR
+- **Filter and sort** the indexed list
 
 </td>
 </tr>
 </table>
+
+![Ragdex web dashboard showing library totals and the indexed documents list](docs/images/web-monitor-dashboard.png)
+
+<details>
+<summary>More dashboard views</summary>
+
+While indexing, the dashboard shows overall progress and details for the current document:
+
+![Ragdex web dashboard while indexing](docs/images/web-monitor-indexing.png)
+
+Failed documents are grouped by reason:
+
+![Ragdex web dashboard failed documents tab](docs/images/web-monitor-failed.png)
+
+</details>
 
 ### 🛠️ MCP Tools Available
 
@@ -83,7 +99,7 @@
 | 📚 **list_books** | Browse by pattern/author/directory |
 | 📅 **recent_books** | Find recently indexed content |
 | 🔄 **refresh_cache** | Update search cache |
-| ...and 8 more! | |
+| ...and 6 more! | |
 
 ### 🎯 Smart Email Filtering
 
@@ -663,7 +679,7 @@ print(f"Documents indexed: {len(rag.book_index)}")
 graph TD
     A[📚 Document Sources<br/>PDF, Word, EPUB, MOBI] --> B[⚙️ Ragdex Indexer<br/>Background Service]
     B --> C[🗄️ ChromaDB<br/>Vector Store<br/>768-dim embeddings]
-    C --> D[🔌 MCP Server<br/>17 Tools & Resources]
+    C --> D[🔌 MCP Server<br/>15 Tools & Resources]
     D --> E[🤖 Claude Desktop<br/>AI Assistant]
 
     F[📧 Email Archives<br/>Apple Mail, Outlook] --> B
@@ -689,8 +705,8 @@ graph TD
 
 - **⚙️ Indexer**: Background service monitoring document changes with automatic retry
 - **🗄️ Vector Store**: ChromaDB with 768-dim embeddings (all-mpnet-base-v2)
-- **🔌 MCP Server**: 17 tools, 5 prompts, 4 resources for document interaction
-- **📊 Web Monitor**: Real-time dashboard at localhost:8888 with search interface
+- **🔌 MCP Server**: 15 tools, 5 prompts, 4 resources for document interaction
+- **📊 Web Monitor**: Real-time dashboard at localhost:8888 with indexing progress, library totals and failed-document management
 
 ---
 

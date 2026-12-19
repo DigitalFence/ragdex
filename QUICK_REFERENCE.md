@@ -91,7 +91,7 @@ ragdex manage-failed                # View and manage failed documents
 ### 2. `ragdex-mcp` - MCP Server
 **Purpose:** Model Context Protocol server for Claude Desktop integration
 
-This is the **main service** that Claude connects to. It provides 17 MCP tools for searching and analyzing your document library.
+This is the **main service** that Claude connects to. It provides 15 MCP tools for searching and analyzing your document library.
 
 ```bash
 # Run manually for testing
@@ -104,7 +104,7 @@ ragdex-mcp
 **Features:**
 - Background thread initialization (v0.3.1+)
 - Configurable warmup with `MCP_WARMUP_ON_START`
-- 17 MCP tools (search, find_practices, compare_perspectives, etc.)
+- 15 MCP tools (search, find_practices, compare_perspectives, etc.)
 - Handles RAG queries from Claude
 
 **When to use:**
@@ -154,7 +154,7 @@ ragdex-index --retry
 ### 4. `ragdex-web` - Web Dashboard
 **Purpose:** Web-based monitoring interface
 
-View real-time indexing progress and library statistics at http://localhost:8888 (PyPI) or http://localhost:9999 (source).
+View real-time indexing progress, library totals, low-text (scanned) documents and failed documents at http://localhost:8888 (PyPI) or http://localhost:9999 (source).
 
 ```bash
 # Run manually
@@ -167,10 +167,10 @@ ragdex-web
 
 **Features:**
 - Real-time indexing progress
-- Library statistics (books, chunks, categories)
-- Recently indexed documents
-- Failed document tracking
-- Search functionality with Enter key support
+- Library totals (documents, passages, waiting, low text, failed)
+- Indexed documents list with a live filter and sortable columns
+- Low-text flag for scanned PDFs, with an OCR action
+- Failed documents grouped by reason, with retry, skip and OCR
 
 **When to use:**
 - Monitor indexing progress
@@ -242,6 +242,7 @@ Search & Discovery:
 
 Content Extraction:
 - extract_pages          # Extract specific pages
+- book_pages             # Show which pages of a book are indexed
 - extract_quotes         # Find notable quotes
 - summarize_book         # Generate AI summaries
 
@@ -255,9 +256,6 @@ System Management:
 - index_status           # Indexing progress
 - refresh_cache          # Refresh search cache
 - warmup                 # Initialize RAG system
-- find_unindexed         # Find unindexed docs
-- reindex_book           # Force reindex
-- clear_failed           # Clear failed list
 ```
 
 ### Prompts (5 Templates)

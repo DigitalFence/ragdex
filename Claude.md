@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Ragdex** is a production-ready MCP (Model Context Protocol) server that enables Claude to access and analyze a personal collection of documents and emails through RAG (Retrieval-Augmented Generation). The system supports multiple document formats (PDFs, Word documents, EPUBs, MOBI/AZW/AZW3 ebooks) and email archives (Apple Mail EMLX, Outlook OLM), featuring automatic indexing, real-time monitoring, smart filtering, and robust error handling.
 
-**Current Status**: ✅ **FULLY OPERATIONAL** v0.2.0 with ARM64 compatibility, 768-dim embeddings, 17 MCP tools, email support, and smart filtering.
+**Current Status**: ✅ **FULLY OPERATIONAL** v0.2.0 with ARM64 compatibility, 768-dim embeddings, 15 MCP tools, email support, and smart filtering.
 
 ## Repository Structure
 
@@ -32,13 +32,13 @@ ragdex/
 
 The system follows a **modular, service-oriented architecture**:
 
-1. **MCP Complete Server** (`src/personal_doc_library/servers/mcp_complete_server.py`): Main MCP server with 17 tools
+1. **MCP Complete Server** (`src/personal_doc_library/servers/mcp_complete_server.py`): Main MCP server with 15 tools
 2. **Shared RAG System** (`src/personal_doc_library/core/shared_rag.py`): Core RAG functionality with vector storage
 3. **Index Monitor** (`src/personal_doc_library/indexing/index_monitor.py`): Background service for automatic indexing
-4. **Web Monitor** (`src/personal_doc_library/monitoring/monitor_web_enhanced.py`): Real-time dashboard (localhost:8888) with Enter key search support
+4. **Web Monitor** (`src/personal_doc_library/monitoring/monitor_web_enhanced.py`): Real-time dashboard (localhost:8888): totals, indexing progress panel, filterable and sortable indexed list, low-text flag, failed documents grouped by reason
 5. **Configuration System** (`src/personal_doc_library/core/config.py`): Centralized path and settings management
 
-### MCP Tools Available (17 total)
+### MCP Tools Available (15 total)
 - **search**: Search library with optional book/email filtering and synthesis
 - **find_practices**: Find specific practices or techniques
 - **compare_perspectives**: Compare perspectives across sources
@@ -53,9 +53,7 @@ The system follows a **modular, service-oriented architecture**:
 - **list_books**: List books by pattern/author/directory
 - **recent_books**: Find recently indexed books
 - **extract_pages**: Extract specific pages from books
-- **find_book_by_metadata**: Search by title/author/publisher
-- **get_book_metadata**: Get detailed book metadata
-- **search_by_date_range**: Search within date ranges
+- **book_pages**: Show which pages of a book have indexed text
 
 ### Key Architectural Patterns
 - **Lazy Loading**: RAG system initialized only when needed to avoid MCP timeouts
