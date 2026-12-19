@@ -1375,8 +1375,8 @@ def api_ocr_book():
                     if book_name in failed_pdfs:
                         book_path = os.path.join(BOOKS_DIR, book_name)
             
-            if not book_path and os.path.exists(BOOK_INDEX_FILE):
-                with open(BOOK_INDEX_FILE, 'r') as f:
+            if not book_path and os.path.exists(INDEX_FILE):
+                with open(INDEX_FILE, 'r') as f:
                     book_index = json.load(f)
                     for path in book_index.keys():
                         if path.endswith(book_name):
