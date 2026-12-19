@@ -7,6 +7,7 @@ import sys
 import os
 from pathlib import Path
 
+
 def send_request(request):
     """Send a request to the MCP server and get response"""
     # Get project root dynamically
@@ -14,8 +15,9 @@ def send_request(request):
     src_path = project_root / "src"
 
     cmd = [
-        "venv_mcp/bin/python", "-m",
-        "personal_doc_library.servers.mcp_complete_server"
+        "venv_mcp/bin/python",
+        "-m",
+        "personal_doc_library.servers.mcp_complete_server",
     ]
 
     proc = subprocess.Popen(
@@ -24,14 +26,13 @@ def send_request(request):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env={
-            "PYTHONPATH": str(src_path),
-            "CHROMA_TELEMETRY": "false"
-        }
+        env={"PYTHONPATH": str(src_path), "CHROMA_TELEMETRY": "false"},
     )
 
     # Send initialize first
-    init_req = json.dumps({"method": "initialize", "params": {}, "jsonrpc": "2.0", "id": 0})
+    init_req = json.dumps(
+        {"method": "initialize", "params": {}, "jsonrpc": "2.0", "id": 0}
+    )
     proc.stdin.write(init_req + "\n")
     proc.stdin.flush()
 
@@ -48,6 +49,7 @@ def send_request(request):
     proc.terminate()
 
     return json.loads(response) if response else None
+
 
 print("Testing MCP Server New Features")
 print("=" * 40)
