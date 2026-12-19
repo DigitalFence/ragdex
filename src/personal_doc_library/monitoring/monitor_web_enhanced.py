@@ -57,6 +57,18 @@ def classify_failure(error):
     return 'Other error', ''
 
 
+def shorten_error(error, full_path):
+    """Drop the document's own path from an error; the row already shows it."""
+    if not full_path or full_path not in error:
+        return error
+    before, after = error.split(full_path, 1)
+    before = before.rstrip(' :"\'(')
+    after = after.lstrip('"\')')
+    if before.lower() in ('file', ''):
+        return after.strip(' ,:') or error
+    return (before + after).strip() or error
+
+
 def is_thin(path, info):
     """True for a PDF that yielded far less text than its size implies (likely a scan).
 
@@ -913,8 +925,7 @@ def api_failed_books():
         if isinstance(details, dict):
             error = str(details.get('error') or '')
             details['reason'], details['reason_help'] = classify_failure(error)
-            # The row already shows the file and folder; drop the repeated full path
-            details['error_short'] = error.split(BOOKS_DIR)[0].rstrip(' :"\'(') or error
+            details['error_short'] = shorten_error(error, details.get('full_path'))
 
     return jsonify(failed_books)
 
