@@ -821,7 +821,8 @@ def api_stats():
             for root, dirs, files in os.walk(BOOKS_DIR):
                 dirs[:] = [d for d in dirs if not d.startswith('.')]
                 for name in files:
-                    if name.startswith('.') or not name.lower().endswith(SUPPORTED_EXTENSIONS):
+                    # Skip hidden files and Office lock files (~$name.docx)
+                    if name.startswith(('.', '~$')) or not name.lower().endswith(SUPPORTED_EXTENSIONS):
                         continue
                     total_files += 1
                     if os.path.relpath(os.path.join(root, name), BOOKS_DIR) not in known:
