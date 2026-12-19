@@ -8,7 +8,6 @@ from flask import Flask, render_template_string, jsonify, request
 import json
 import os
 from datetime import datetime
-import glob
 from personal_doc_library.core.config import config
 import math
 
@@ -22,1054 +21,689 @@ INDEX_FILE = os.path.join(DB_DIR, "book_index.json")
 FAILED_PDFS_FILE = os.path.join(DB_DIR, "failed_pdfs.json")
 LOCK_FILE = "/tmp/spiritual_library_index.lock"
 
+SUPPORTED_EXTENSIONS = ('.pdf', '.docx', '.doc', '.epub', '.mobi', '.azw', '.azw3',
+                        '.pptx', '.ppt', '.emlx', '.eml', '.olm')
+
+# A PDF of at least this size with more than this many megabytes per passage is
+# flagged as "low text".
+THIN_MIN_FILE_MB = 1
+THIN_MB_PER_PASSAGE = 0.5
+
+# Plain-language groups for the failed list: (substring of the error, label, what to do)
+FAILURE_REASONS = (
+    ('skipped by user', 'Skipped', 'You chose to skip these. Retry puts them back in the queue.'),
+    ('no content extracted', 'No text found',
+     'Usually a scanned document, where every page is a picture. OCR may recover the text.'),
+    ('not a zip archive', 'Word file not readable',
+     'The Word reader rejected these. For an old .doc file, saving it as .docx usually fixes it.'),
+    ('not a word file', 'Word file not readable',
+     'The Word reader rejected these. For an old .doc file, saving it as .docx usually fixes it.'),
+    ('encrypt', 'Password protected', 'Remove the password from the file, then retry.'),
+    ('decrypt', 'Password protected', 'Remove the password from the file, then retry.'),
+    ('password', 'Password protected', 'Remove the password from the file, then retry.'),
+    ('timeout', 'Took too long', 'Processing ran out of time. Retry, or split the file into smaller parts.'),
+    ('timed out', 'Took too long', 'Processing ran out of time. Retry, or split the file into smaller parts.'),
+    ('page tree', 'Damaged file', 'The file structure is broken. Re-saving or re-exporting it may help.'),
+    ('empty', 'Empty file', 'The file has no content to index.'),
+)
+
+
+def classify_failure(error):
+    """Return (label, help) describing a failed document's error in plain words."""
+    text = str(error or '').lower()
+    for needle, label, help_text in FAILURE_REASONS:
+        if needle in text:
+            return label, help_text
+    return 'Other error', ''
+
+
+def shorten_error(error, full_path):
+    """Drop the document's own path from an error; the row already shows it."""
+    if not full_path or full_path not in error:
+        return error
+    before, after = error.split(full_path, 1)
+    before = before.rstrip(' :"\'(')
+    after = after.lstrip('"\')')
+    if before.lower() in ('file', ''):
+        return after.strip(' ,:') or error
+    return (before + after).strip() or error
+
+
+def is_thin(path, info):
+    """True for a PDF that yielded far less text than its size implies (likely a scan).
+
+    The index only records pages that had text, so page count cannot show this;
+    megabytes of file per passage can.
+    """
+    if not path.lower().endswith('.pdf'):
+        return False
+    try:
+        size_mb = os.path.getsize(os.path.join(BOOKS_DIR, path)) / 1_000_000
+    except OSError:
+        return False
+    chunks = max(info.get('chunks', 0) or 0, 1)
+    return size_mb >= THIN_MIN_FILE_MB and size_mb / chunks > THIN_MB_PER_PASSAGE
+
+
+def load_json(path):
+    """Read a JSON state file, returning {} if it is missing or unreadable."""
+    try:
+        with open(path, 'r') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
 # HTML template
 HTML_TEMPLATE = """
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>Personal Document Library Monitor</title>
+    <title>Ragdex Library</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
+        :root {
+            color-scheme: light dark;
+            --bg: #f6f6f4;
+            --surface: #ffffff;
+            --line: #e4e4df;
+            --line-soft: #efefeb;
+            --text: #1f2328;
+            --muted: #6a6f76;
+            --accent: #2f5fd0;
+            --accent-soft: #e9effc;
+            --ok: #1a7f4b;
+            --ok-soft: #e3f4ea;
+            --warn: #9a5b00;
+            --warn-soft: #fbf0d9;
+            --bad: #b3261e;
+            --bad-soft: #fbe9e7;
+            --radius: 10px;
         }
-        
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #15171a;
+                --surface: #1d2024;
+                --line: #2e3238;
+                --line-soft: #262a2f;
+                --text: #e6e8eb;
+                --muted: #9aa1aa;
+                --accent: #7da2f5;
+                --accent-soft: #232f4a;
+                --ok: #5fcf93;
+                --ok-soft: #1b3327;
+                --warn: #e6b455;
+                --warn-soft: #3a2f17;
+                --bad: #f08a80;
+                --bad-soft: #3d201d;
+            }
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #f5f5f5;
-            color: #333;
-            line-height: 1.6;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            font-size: 14px;
+            line-height: 1.5;
+            background: var(--bg);
+            color: var(--text);
         }
-        
-        .container {
-            max-width: 1400px;
-            margin: 0 auto;
-            padding: 20px;
+        .page { max-width: 1180px; margin: 0 auto; padding: 28px 24px 60px; }
+
+        /* Header */
+        .top { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 22px; }
+        .top h1 { font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
+        .top .where { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+        .top .spacer { flex: 1; }
+        .pill {
+            display: inline-flex; align-items: center; gap: 8px;
+            padding: 5px 12px; border-radius: 999px;
+            font-size: 13px; font-weight: 600;
+            background: var(--ok-soft); color: var(--ok);
         }
-        
-        header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 30px 0;
-            text-align: center;
-            border-radius: 10px;
-            margin-bottom: 30px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+        .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+        .pill.indexing { background: var(--accent-soft); color: var(--accent); }
+        .pill.indexing .dot { animation: pulse 1.2s ease-in-out infinite; }
+        .pill.paused { background: var(--warn-soft); color: var(--warn); }
+        .pill.error { background: var(--bad-soft); color: var(--bad); }
+        @keyframes pulse { 50% { opacity: 0.3; } }
+        @media (prefers-reduced-motion: reduce) { .pill.indexing .dot { animation: none; } }
+        .updated { color: var(--muted); font-size: 12px; }
+
+        /* Buttons */
+        button { font: inherit; color: inherit; cursor: pointer; }
+        .btn {
+            padding: 6px 12px; border-radius: 7px;
+            border: 1px solid var(--line); background: var(--surface);
+            font-size: 13px; font-weight: 550;
         }
-        
-        header h1 {
-            font-size: 2.5em;
-            margin-bottom: 10px;
+        .btn:hover { border-color: var(--muted); }
+        .btn:disabled { opacity: 0.5; cursor: default; }
+        .btn.small { padding: 3px 9px; font-size: 12px; }
+        .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+        @media (prefers-color-scheme: dark) { .btn.primary { color: #10131a; } }
+        :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+        /* Stat tiles */
+        .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+        .tile {
+            background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 14px 16px; text-align: left;
         }
-        
-        .status-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-            gap: 20px;
-            margin-bottom: 30px;
+        button.tile:hover { border-color: var(--muted); }
+        .tile .label { color: var(--muted); font-size: 12px; font-weight: 550; }
+        .tile .value { font-size: 26px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; margin-top: 2px; }
+        .tile .hint { color: var(--muted); font-size: 12px; }
+        .tile.warn .value { color: var(--warn); }
+        .tile.bad .value { color: var(--bad); }
+
+        /* Panels */
+        .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 16px; }
+        .panel-pad { padding: 16px 18px; }
+        .notice { padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 16px; background: var(--warn-soft); color: var(--warn); }
+        .notice.bad { background: var(--bad-soft); color: var(--bad); }
+        [hidden] { display: none !important; }
+
+        /* Progress */
+        .now-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+        .now-head strong { font-size: 14px; }
+        .bar { height: 8px; background: var(--line-soft); border-radius: 999px; overflow: hidden; margin: 10px 0; }
+        .bar > div { height: 100%; width: 0; background: var(--accent); border-radius: 999px; transition: width 0.4s ease; }
+        .now-file { overflow-wrap: anywhere; font-weight: 550; }
+        .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 20px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+        .facts dt { color: var(--muted); font-size: 12px; }
+        .facts dd { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+        .muted { color: var(--muted); }
+        .small { font-size: 12px; }
+
+        /* Tabs and toolbar */
+        .tabs { display: flex; gap: 4px; padding: 10px 12px 0; border-bottom: 1px solid var(--line); }
+        .tab {
+            padding: 8px 12px; border: none; background: none;
+            font-weight: 600; font-size: 14px; color: var(--muted);
+            border-bottom: 2px solid transparent; margin-bottom: -1px;
         }
-        
-        .card {
-            background: white;
-            padding: 25px;
-            border-radius: 10px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+        .tab .count { font-weight: 500; color: var(--muted); margin-left: 4px; font-variant-numeric: tabular-nums; }
+        .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 16px; }
+        .toolbar input[type="search"] {
+            flex: 1; min-width: 220px; padding: 7px 10px;
+            border: 1px solid var(--line); border-radius: 7px;
+            background: var(--bg); color: var(--text); font: inherit;
         }
-        
-        .card h2 {
-            color: #667eea;
-            margin-bottom: 15px;
-            font-size: 1.3em;
-        }
-        
-        .status-indicator {
-            display: inline-block;
-            width: 12px;
-            height: 12px;
-            border-radius: 50%;
-            margin-right: 8px;
-            animation: pulse 2s infinite;
-        }
-        
-        .status-idle { background: #10b981; }
-        .status-indexing { 
-            background: #f59e0b; 
-            animation: pulse 1s infinite;
-        }
-        .status-paused { 
-            background: #6366f1; 
-        }
-        .status-error { background: #ef4444; }
-        
-        @keyframes pulse {
-            0% { opacity: 1; }
-            50% { opacity: 0.5; }
-            100% { opacity: 1; }
-        }
-        
-        .stat-value {
-            font-size: 2em;
-            font-weight: bold;
-            color: #764ba2;
-        }
-        
-        .stat-label {
-            color: #666;
-            font-size: 0.9em;
-        }
-        
-        .progress-bar {
-            width: 100%;
-            height: 20px;
-            background: #e5e7eb;
-            border-radius: 10px;
-            overflow: hidden;
-            margin: 10px 0;
-        }
-        
-        .progress-fill {
-            height: 100%;
-            background: linear-gradient(90deg, #667eea, #764ba2);
-            transition: width 0.3s ease;
-        }
-        
-        .file-list {
-            max-height: 200px;
-            overflow-y: auto;
-            border: 1px solid #e5e7eb;
-            border-radius: 5px;
-            padding: 10px;
-            margin-top: 10px;
-            font-family: monospace;
-            font-size: 0.9em;
-        }
-        
-        .file-item {
-            padding: 5px 0;
-            border-bottom: 1px solid #f3f4f6;
-        }
-        
-        .timestamp {
-            color: #9ca3af;
-            font-size: 0.8em;
-        }
-        
-        .lock-info {
-            background: #fef3c7;
-            border: 1px solid #fbbf24;
-            padding: 10px;
-            border-radius: 5px;
-            margin-top: 10px;
-        }
-        
-        .lock-stale {
-            background: #fee2e2;
-            border-color: #f87171;
-        }
-        
-        .info {
-            background: #e0f2fe;
-            border: 1px solid #0284c7;
-            color: #075985;
-            padding: 15px;
-            border-radius: 5px;
-            margin: 20px 0;
-        }
-        
-        /* Book table styles */
-        .book-table-container {
-            background: white;
-            padding: 25px;
-            border-radius: 10px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-            margin-top: 30px;
-        }
-        
-        .search-bar {
-            margin-bottom: 20px;
-            display: flex;
-            gap: 10px;
-        }
-        
-        .search-input {
-            flex: 1;
-            padding: 10px;
-            border: 1px solid #e5e7eb;
-            border-radius: 5px;
-            font-size: 16px;
-        }
-        
-        .search-button {
-            padding: 10px 20px;
-            background: #667eea;
-            color: white;
-            border: none;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 16px;
-        }
-        
-        .search-button:hover {
-            background: #764ba2;
-        }
-        
-        table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        
+        .toolbar label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+        .result-count { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+
+        /* Tables */
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; }
         th {
-            background: #f3f4f6;
-            padding: 12px;
-            text-align: left;
-            font-weight: 600;
-            color: #374151;
-            border-bottom: 2px solid #e5e7eb;
+            text-align: left; font-size: 12px; font-weight: 600; color: var(--muted);
+            padding: 8px 16px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+            background: var(--bg); white-space: nowrap;
         }
-        
-        td {
-            padding: 12px;
-            border-bottom: 1px solid #f3f4f6;
+        th button { border: none; background: none; font: inherit; color: inherit; padding: 0; }
+        th button:hover { color: var(--text); }
+        th .arrow { display: inline-block; width: 10px; }
+        td { padding: 9px 16px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+        tr:last-child td { border-bottom: none; }
+        tbody tr:hover { background: var(--bg); }
+        .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .nowrap { white-space: nowrap; }
+        .doc-name { font-weight: 550; overflow-wrap: anywhere; }
+        .doc-folder { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+        .tag {
+            display: inline-block; padding: 1px 7px; border-radius: 5px;
+            font-size: 11px; font-weight: 600; letter-spacing: 0.02em;
+            background: var(--line-soft); color: var(--muted);
         }
-        
-        tr:hover {
-            background: #f9fafb;
-        }
-        
-        .pagination {
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            gap: 10px;
-            margin-top: 20px;
-        }
-        
-        .page-button {
-            padding: 8px 12px;
-            border: 1px solid #e5e7eb;
-            background: white;
-            cursor: pointer;
-            border-radius: 5px;
-        }
-        
-        .page-button:hover {
-            background: #f3f4f6;
-        }
-        
-        .page-button.active {
-            background: #667eea;
-            color: white;
-            border-color: #667eea;
-        }
-        
-        .page-button:disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
-        }
-        
-        .failed-books-section {
-            background: #fef2f2;
-            border: 1px solid #fecaca;
-            padding: 15px;
-            border-radius: 5px;
-            margin-top: 20px;
-        }
-        
-        .failed-book-item {
-            padding: 10px;
-            margin: 5px 0;
-            background: white;
-            border-radius: 5px;
-            border: 1px solid #fecaca;
-        }
-        
-        .error-message {
-            color: #dc2626;
-            font-size: 0.9em;
-            margin-top: 5px;
-        }
-        
-        .retry-button {
-            padding: 5px 10px;
-            background: #f59e0b;
-            color: white;
-            border: none;
-            border-radius: 3px;
-            cursor: pointer;
-            font-size: 0.9em;
-            margin-top: 5px;
-        }
-        
-        .retry-button:hover {
-            background: #d97706;
-        }
-        
-        .skip-button {
-            padding: 5px 10px;
-            background: #6b7280;
-            color: white;
-            border: none;
-            border-radius: 3px;
-            cursor: pointer;
-            font-size: 0.9em;
-            margin-left: 5px;
-        }
+        .tag.warn { background: var(--warn-soft); color: var(--warn); }
+        .actions { white-space: nowrap; text-align: right; }
+        .actions .btn + .btn { margin-left: 4px; }
+        .empty { padding: 36px 16px; text-align: center; color: var(--muted); }
 
-        .skip-button:hover {
-            background: #4b5563;
-        }
+        .group-head { padding: 12px 16px 6px; font-weight: 650; font-size: 13px; }
+        .group-head .count { color: var(--muted); font-weight: 500; margin-left: 4px; }
+        .group-help { padding: 0 16px 8px; color: var(--muted); font-size: 12px; }
+        .failed-table { table-layout: fixed; }
+        .failed-table td.when { width: 190px; }
+        .failed-table td.actions { width: 250px; }
+        .err { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 
-        .ocr-button {
-            padding: 5px 10px;
-            background: #8b5cf6;
-            color: white;
-            border: none;
-            border-radius: 3px;
-            cursor: pointer;
-            font-size: 0.9em;
-            margin-left: 5px;
-        }
+        .pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+        .pager .btns { display: flex; gap: 6px; align-items: center; }
 
-        .ocr-button:hover {
-            background: #7c3aed;
-        }
-
-        .ocr-button:disabled {
-            background: #d1d5db;
-            cursor: not-allowed;
-        }
-        
-        .control-button {
-            padding: 10px 20px;
-            border: none;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 16px;
-            margin-right: 10px;
-            font-weight: 600;
-            transition: background 0.3s ease;
-        }
-        
-        .pause-button {
-            background: #f59e0b;
-            color: white;
-        }
-        
-        .pause-button:hover {
-            background: #d97706;
-        }
-        
-        .resume-button {
-            background: #10b981;
-            color: white;
-        }
-        
-        .resume-button:hover {
-            background: #059669;
-        }
-        
-        .remaining-info {
-            background: #fef3c7;
-            border: 1px solid #fbbf24;
-            padding: 10px;
-            border-radius: 5px;
-            margin: 10px 0;
-            font-weight: bold;
-        }
-        
-        .tab-buttons {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 20px;
-        }
-        
-        .tab-button {
-            padding: 10px 20px;
-            background: #e5e7eb;
-            border: none;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 16px;
-        }
-        
-        .tab-button.active {
-            background: #667eea;
-            color: white;
-        }
-        
-        .tab-content {
-            display: none;
-        }
-        
-        .tab-content.active {
-            display: block;
-        }
-        
-        .loading {
-            text-align: center;
-            padding: 40px;
-            color: #6b7280;
-        }
-        
-        .author-badge {
-            display: inline-block;
-            padding: 2px 8px;
-            background: #e0e7ff;
-            color: #4338ca;
-            border-radius: 3px;
-            font-size: 0.85em;
-        }
+        #toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 10; max-width: 420px; }
+        .toast { background: var(--text); color: var(--bg); padding: 10px 14px; border-radius: 8px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,0.25); overflow-wrap: anywhere; }
     </style>
 </head>
 <body>
-    <div class="container">
-        <header>
-            <h1>📚 Personal Document Library Monitor</h1>
-            <p>Enhanced monitoring with detailed book listings</p>
-        </header>
-        
-        <div class="info">
-            <strong>ℹ️ Note:</strong> This enhanced monitor shows detailed indexing progress, remaining books, and a complete table of all indexed books.
+<div class="page">
+    <header class="top">
+        <div>
+            <h1>Ragdex Library</h1>
+            <div class="where" id="library-path"></div>
         </div>
-        
-        <div class="status-grid">
-            <!-- Indexing Status -->
-            <div class="card">
-                <h2>Indexing Status</h2>
-                <p>
-                    <span id="status-indicator" class="status-indicator"></span>
-                    <span id="status-text">Loading...</span>
-                </p>
-                <p class="timestamp" id="status-time"></p>
-                <div id="progress-container" style="display:none;">
-                    <div class="progress-bar">
-                        <div id="progress-fill" class="progress-fill"></div>
-                    </div>
-                    <p id="progress-text"></p>
-                    <div id="remaining-info" class="remaining-info"></div>
-                </div>
-                <div id="current-file" style="margin-top:10px;"></div>
-                <div id="control-buttons" style="margin-top:15px;">
-                    <button id="pause-btn" class="control-button pause-button" onclick="pauseIndexing()" style="display:none;">
-                        ⏸️ Pause Indexing
-                    </button>
-                    <button id="resume-btn" class="control-button resume-button" onclick="resumeIndexing()" style="display:none;">
-                        ▶️ Resume Indexing
-                    </button>
-                </div>
-            </div>
-            
-            <!-- Library Statistics -->
-            <div class="card">
-                <h2>Library Statistics</h2>
-                <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px;">
-                    <div>
-                        <div class="stat-value" id="total-books">0</div>
-                        <div class="stat-label">📚 Documents</div>
-                    </div>
-                    <div>
-                        <div class="stat-value" id="total-emails">0</div>
-                        <div class="stat-label">📧 Emails</div>
-                    </div>
-                    <div>
-                        <div class="stat-value" id="email-attachments">0</div>
-                        <div class="stat-label">📎 Email Attachments</div>
-                    </div>
-                    <div>
-                        <div class="stat-value" id="total-chunks">0</div>
-                        <div class="stat-label">Text Chunks</div>
-                    </div>
-                    <div>
-                        <div class="stat-value" id="pending-pdfs">0</div>
-                        <div class="stat-label">Books Remaining</div>
-                    </div>
-                    <div>
-                        <div class="stat-value" id="failed-pdfs">0</div>
-                        <div class="stat-label">Failed Documents</div>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Lock Status -->
-            <div class="card">
-                <h2>Lock Status</h2>
-                <div id="lock-status">
-                    <p>Checking lock status...</p>
-                </div>
-            </div>
-        </div>
-        
-        <!-- Status Details -->
-        <div class="card">
-            <h2>Status Details</h2>
-            <div id="recent-activity" class="file-list"></div>
-        </div>
-        
-        <!-- Book Table Section -->
-        <div class="book-table-container">
-            <h2>📚 Indexed Documents Library</h2>
-            
-            <div class="tab-buttons">
-                <button class="tab-button active" onclick="showTab('indexed')">Indexed Books</button>
-                <button class="tab-button" onclick="showTab('failed')">Failed Books</button>
-            </div>
-            
-            <!-- Indexed Books Tab -->
-            <div id="indexed-tab" class="tab-content active">
-                <div class="search-bar">
-                    <input type="text" id="search-input" class="search-input" placeholder="Search books by title, author, or category...">
-                    <button class="search-button" onclick="searchBooks()">Search</button>
-                    <button class="search-button" onclick="clearSearch()">Clear</button>
-                </div>
-                
-                <div id="books-table-container">
-                    <div class="loading">Loading books...</div>
-                </div>
-                
-                <div id="pagination" class="pagination"></div>
-            </div>
-            
-            <!-- Failed Books Tab -->
-            <div id="failed-tab" class="tab-content">
-                <div id="failed-books-container">
-                    <div class="loading">Loading failed books...</div>
-                </div>
-            </div>
-        </div>
-    </div>
-    
-    <script>
-        let currentPage = 1;
-        let totalPages = 1;
-        let searchQuery = '';
-        let allBooks = [];
-        let failedBooks = {};
-        
-        function showTab(tabName) {
-            // Update tab buttons
-            document.querySelectorAll('.tab-button').forEach(btn => {
-                btn.classList.remove('active');
-            });
-            event.target.classList.add('active');
-            
-            // Update tab content
-            document.querySelectorAll('.tab-content').forEach(content => {
-                content.classList.remove('active');
-            });
-            document.getElementById(tabName + '-tab').classList.add('active');
-            
-            // Load data for the tab
-            if (tabName === 'indexed') {
-                loadBooks(1);
-            } else if (tabName === 'failed') {
-                loadFailedBooks();
-            }
-        }
-        
-        function updateStatus() {
-            fetch('/api/status')
-                .then(response => response.json())
-                .then(data => {
-                    // Update status indicator
-                    const indicator = document.getElementById('status-indicator');
-                    const statusText = document.getElementById('status-text');
-                    const statusTime = document.getElementById('status-time');
-                    
-                    indicator.className = 'status-indicator status-' + data.status;
-                    statusText.textContent = data.status.charAt(0).toUpperCase() + data.status.slice(1);
-                    statusTime.textContent = 'Last updated: ' + new Date(data.timestamp).toLocaleString();
-                    
-                    // Update progress if indexing or if progress data shows active work
-                    const progressContainer = document.getElementById('progress-container');
-                    const activeStages = ['loading', 'extracting', 'chunking', 'embedding'];
-                    const isActivelyProcessing = data.details && data.details.stage && activeStages.includes(data.details.stage);
-                    if ((data.status === 'indexing' || isActivelyProcessing) && data.details) {
-                        // Override displayed status when progress shows active work
-                        if (isActivelyProcessing && data.status !== 'indexing') {
-                            indicator.className = 'status-indicator status-indexing';
-                            statusText.textContent = 'Indexing';
-                        }
-                        progressContainer.style.display = 'block';
+        <div class="spacer"></div>
+        <span class="updated" id="status-time"></span>
+        <span class="pill" id="status-pill"><span class="dot"></span><span id="status-text">Loading</span></span>
+        <button class="btn" id="pause-btn" hidden>Pause indexing</button>
+        <button class="btn primary" id="resume-btn" hidden>Resume indexing</button>
+    </header>
 
-                        if (data.details.progress) {
-                            const [current, total] = data.details.progress.split('/').map(n => parseInt(n));
-                            const percentage = total > 0 ? (current / total * 100) : 0;
-                            const remaining = total - current;
-                            document.getElementById('progress-fill').style.width = percentage + '%';
-                            document.getElementById('progress-text').textContent =
-                                `Progress: ${current}/${total} (${Math.round(percentage)}%)`;
-                            document.getElementById('remaining-info').innerHTML =
-                                `📚 Processing ${current} of ${total} books (${remaining} remaining)`;
-                        } else if (data.details.current_batch) {
-                            // No document-level progress but batch info available
-                            const batchMatch = data.details.current_batch.match(/Batch (\d+)\/(\d+)/);
-                            if (batchMatch) {
-                                const batchCurrent = parseInt(batchMatch[1]);
-                                const batchTotal = parseInt(batchMatch[2]);
-                                const percentage = batchTotal > 0 ? (batchCurrent / batchTotal * 100) : 0;
-                                document.getElementById('progress-fill').style.width = percentage + '%';
-                                document.getElementById('progress-text').textContent =
-                                    `Embedding: batch ${batchCurrent}/${batchTotal} (${Math.round(percentage)}%)`;
-                            } else {
-                                document.getElementById('progress-text').textContent =
-                                    `Processing: ${data.details.current_batch}`;
-                            }
-                            document.getElementById('remaining-info').innerHTML =
-                                `📦 ${(data.details.chunks_generated || 0).toLocaleString()} chunks from ${(data.details.total_pages || 0).toLocaleString()} pages`;
-                        } else {
-                            document.getElementById('progress-fill').style.width = '0%';
-                            document.getElementById('progress-text').textContent = `Stage: ${data.details.stage || 'processing'}`;
-                            document.getElementById('remaining-info').innerHTML = '';
-                        }
-                        
-                        if (data.details.current_file) {
-                            let fileInfo = `<strong>Processing:</strong> ${data.details.current_file}`;
-                            
-                            // Add chunk progress if available
-                            if (data.details.chunks_generated !== undefined) {
-                                fileInfo += `<br><span style="color: #4CAF50;">📦 Chunks: ${data.details.chunks_generated || 0}`;
-                                if (data.details.total_pages) {
-                                    fileInfo += ` (from ${data.details.total_pages} pages)`;
-                                }
-                                fileInfo += '</span>';
-                            }
-                            
-                            // Add processing stage if available
-                            if (data.details.stage) {
-                                const stageEmoji = {
-                                    'loading': '📖',
-                                    'chunking': '✂️',
-                                    'embedding': '🔄',
-                                    'completed': '✅'
-                                };
-                                fileInfo += `<br><span style="color: #2196F3;">${stageEmoji[data.details.stage] || '⏳'} Stage: ${data.details.stage}`;
-                                if (data.details.current_batch) {
-                                    fileInfo += ` (${data.details.current_batch})`;
-                                }
-                                fileInfo += '</span>';
-                            }
-                            
-                            document.getElementById('current-file').innerHTML = fileInfo;
-                        }
-                    } else {
-                        progressContainer.style.display = 'none';
-                        document.getElementById('current-file').innerHTML = '';
-                    }
-                    
-                    // Update activity details
-                    const activityDiv = document.getElementById('recent-activity');
-                    let details = [];
-                    
-                    if (data.details) {
-                        if (data.details.last_run) {
-                            details.push(`Last run: ${data.details.last_run}`);
-                        }
-                        if (data.details.indexed !== undefined) {
-                            details.push(`Files indexed: ${data.details.indexed}`);
-                        }
-                        if (data.details.failed) {
-                            details.push(`Files failed: ${data.details.failed}`);
-                        }
-                        if (data.details.current_file && data.status === 'indexing') {
-                            details.push(`Currently processing: ${data.details.current_file}`);
-                        }
-                    }
-                    
-                    activityDiv.innerHTML = details.length > 0 
-                        ? details.map(d => `<div class="file-item">${d}</div>`).join('')
-                        : '<div class="file-item">No recent activity</div>';
-                    
-                    // Update pause/resume button visibility
-                    updateControlButtons();
-                })
-                .catch(error => {
-                    console.error('Error updating status:', error);
-                });
-        }
-        
-        function updateStats() {
-            fetch('/api/stats')
-                .then(response => response.json())
-                .then(data => {
-                    document.getElementById('total-books').textContent = data.total_books;
-                    document.getElementById('total-emails').textContent = data.total_emails || 0;
-                    document.getElementById('email-attachments').textContent = data.email_attachments || 0;
-                    document.getElementById('total-chunks').textContent = data.total_chunks.toLocaleString();
-                    document.getElementById('pending-pdfs').textContent = data.pending_pdfs;
-                    document.getElementById('failed-pdfs').textContent = data.failed_pdfs;
-                })
-                .catch(error => {
-                    console.error('Error updating stats:', error);
-                });
-        }
-        
-        function updateLockStatus() {
-            fetch('/api/lock-status')
-                .then(response => response.json())
-                .then(data => {
-                    const lockDiv = document.getElementById('lock-status');
-                    
-                    if (data.exists) {
-                        const isStale = data.stale;
-                        const ageMinutes = Math.round(data.age_minutes || 0);
-                        
-                        lockDiv.innerHTML = `
-                            <div class="lock-info ${isStale ? 'lock-stale' : ''}">
-                                <p><strong>Lock Active</strong></p>
-                                <p>PID: ${data.pid || 'Unknown'}</p>
-                                <p>Age: ${ageMinutes} minutes</p>
-                                ${isStale ? '<p>⚠️ This lock appears to be stale</p>' : ''}
-                            </div>
-                        `;
-                    } else {
-                        lockDiv.innerHTML = '<p>✅ No active lock</p>';
-                    }
-                })
-                .catch(error => {
-                    console.error('Error updating lock status:', error);
-                });
-        }
-        
-        function loadBooks(page = 1) {
-            currentPage = page;
-            const url = searchQuery 
-                ? `/api/books?page=${page}&search=${encodeURIComponent(searchQuery)}`
-                : `/api/books?page=${page}`;
-                
-            fetch(url)
-                .then(response => response.json())
-                .then(data => {
-                    allBooks = data.books;
-                    totalPages = data.total_pages;
-                    renderBooksTable(data.books);
-                    renderPagination();
-                })
-                .catch(error => {
-                    console.error('Error loading books:', error);
-                    document.getElementById('books-table-container').innerHTML = 
-                        '<div class="error-message">Error loading books</div>';
-                });
-        }
-        
-        function renderBooksTable(books) {
-            if (books.length === 0) {
-                document.getElementById('books-table-container').innerHTML = 
-                    '<div class="file-item">No books found</div>';
-                return;
-            }
-            
-            let html = `
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Book Title</th>
-                            <th>Author/Category</th>
-                            <th>Pages</th>
-                            <th>Chunks</th>
-                            <th>Indexed Date</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-            `;
-            
-            books.forEach(book => {
-                const author = extractAuthor(book.path);
-                const indexedDate = new Date(book.indexed_at).toLocaleDateString();
-                
-                // Check if extraction might be incomplete (heuristic: less than 2 chunks per page)
-                const avgChunksPerPage = book.chunks / book.pages;
-                const isSuspicious = avgChunksPerPage < 2 || book.pages < 10;
-                
-                html += `
-                    <tr>
-                        <td>${book.name}</td>
-                        <td><span class="author-badge">${author}</span></td>
-                        <td>${book.pages} ${isSuspicious ? '⚠️' : ''}</td>
-                        <td>${book.chunks}</td>
-                        <td>${indexedDate}</td>
-                        <td>
-                            ${isSuspicious ? `<button class="ocr-button" onclick="ocrBook('${book.name}', '${book.path}')" title="Suspicious extraction - consider OCR">OCR</button>` : ''}
-                        </td>
-                    </tr>
-                `;
-            });
-            
-            html += '</tbody></table>';
-            document.getElementById('books-table-container').innerHTML = html;
-        }
-        
-        function extractAuthor(path) {
-            // Extract author/category from path
-            const parts = path.split('/');
-            if (parts.length > 1) {
-                if (parts[0].includes("'s Books")) {
-                    return parts[0].replace("'s Books", "");
-                } else if (parts[0].includes("Books")) {
-                    return parts[0].replace(" Books", "");
-                }
-            }
-            return "General";
-        }
-        
-        function renderPagination() {
-            const paginationDiv = document.getElementById('pagination');
-            let html = '';
-            
-            // Previous button
-            html += `<button class="page-button" onclick="loadBooks(${currentPage - 1})" 
-                     ${currentPage === 1 ? 'disabled' : ''}>Previous</button>`;
-            
-            // Page numbers
-            let startPage = Math.max(1, currentPage - 2);
-            let endPage = Math.min(totalPages, startPage + 4);
-            
-            if (endPage - startPage < 4) {
-                startPage = Math.max(1, endPage - 4);
-            }
-            
-            if (startPage > 1) {
-                html += `<button class="page-button" onclick="loadBooks(1)">1</button>`;
-                if (startPage > 2) html += '<span>...</span>';
-            }
-            
-            for (let i = startPage; i <= endPage; i++) {
-                html += `<button class="page-button ${i === currentPage ? 'active' : ''}" 
-                         onclick="loadBooks(${i})">${i}</button>`;
-            }
-            
-            if (endPage < totalPages) {
-                if (endPage < totalPages - 1) html += '<span>...</span>';
-                html += `<button class="page-button" onclick="loadBooks(${totalPages})">${totalPages}</button>`;
-            }
-            
-            // Next button
-            html += `<button class="page-button" onclick="loadBooks(${currentPage + 1})" 
-                     ${currentPage === totalPages ? 'disabled' : ''}>Next</button>`;
-            
-            // Page info
-            html += `<span style="margin-left: 20px;">Page ${currentPage} of ${totalPages}</span>`;
-            
-            paginationDiv.innerHTML = html;
-        }
-        
-        function searchBooks() {
-            searchQuery = document.getElementById('search-input').value;
-            loadBooks(1);
-        }
-        
-        function clearSearch() {
-            document.getElementById('search-input').value = '';
-            searchQuery = '';
-            loadBooks(1);
-        }
-        
-        function loadFailedBooks() {
-            fetch('/api/books/failed')
-                .then(response => response.json())
-                .then(data => {
-                    failedBooks = data;
-                    renderFailedBooks();
-                })
-                .catch(error => {
-                    console.error('Error loading failed books:', error);
-                });
-        }
-        
-        function renderFailedBooks() {
-            const container = document.getElementById('failed-books-container');
-            
-            if (Object.keys(failedBooks).length === 0) {
-                container.innerHTML = '<div class="file-item">No failed books</div>';
-                return;
-            }
-            
-            let html = '<div class="failed-books-section">';
-            
-            for (const [bookName, details] of Object.entries(failedBooks)) {
-                const failedDate = new Date(details.failed_at || details.skipped_at).toLocaleString();
-                const isSkipped = details.error === 'Skipped by user';
-                html += `
-                    <div class="failed-book-item">
-                        <strong>${bookName}</strong>
-                        <div class="error-message">${details.error}</div>
-                        <div class="timestamp">${isSkipped ? 'Skipped' : 'Failed'} at: ${failedDate}${details.retry_count ? ' | Attempts: ' + details.retry_count : ''}</div>
-                        <button class="retry-button" onclick="retryBook('${bookName}')">Retry</button>
-                        ${!isSkipped ? `<button class="skip-button" onclick="skipBook('${bookName}')">Skip</button>` : ''}
-                        <button class="ocr-button" onclick="ocrBook('${bookName}', '')">Try OCR</button>
-                    </div>
-                `;
-            }
-            
-            html += '</div>';
-            container.innerHTML = html;
-        }
-        
-        function retryBook(bookName) {
-            if (confirm(`Retry indexing ${bookName}?`)) {
-                fetch(`/api/retry/${encodeURIComponent(bookName)}`, { method: 'POST' })
-                    .then(response => response.json())
-                    .then(data => {
-                        alert(data.message);
-                        loadFailedBooks();
-                    })
-                    .catch(error => {
-                        alert('Error retrying book: ' + error);
-                    });
-            }
-        }
-        
-        function skipBook(bookName) {
-            if (confirm(`Skip indexing ${bookName}? It will stay in the failed list and won't be retried automatically.`)) {
-                fetch(`/api/skip/${encodeURIComponent(bookName)}`, { method: 'POST' })
-                    .then(response => response.json())
-                    .then(data => {
-                        alert(data.message);
-                        loadFailedBooks();
-                        updateStats();
-                    })
-                    .catch(error => {
-                        alert('Error skipping book: ' + error);
-                    });
-            }
-        }
+    <div class="notice bad" id="offline-notice" hidden>The dashboard can't reach its server. The numbers below may be out of date.</div>
+    <div class="notice" id="lock-notice" hidden></div>
 
-        function ocrBook(bookName, bookPath) {
-            if (confirm(`Run OCR on ${bookName}? This may take several minutes.`)) {
-                // Disable the button to prevent multiple clicks
-                event.target.disabled = true;
-                event.target.textContent = 'Processing...';
-                
-                fetch('/api/ocr', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        book_name: bookName,
-                        book_path: bookPath
-                    })
-                })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.status === 'success') {
-                        alert(`✅ OCR completed successfully for ${bookName}. The file will be reindexed automatically.`);
-                    } else if (data.status === 'skipped') {
-                        alert(`⏭️ ${bookName} has already been OCR'd.`);
-                    } else {
-                        alert(`❌ OCR failed for ${bookName}: ${data.error}`);
-                    }
-                    // Reload the page to refresh the book lists
-                    setTimeout(() => {
-                        location.reload();
-                    }, 2000);
-                })
-                .catch(error => {
-                    alert('Error processing OCR: ' + error);
-                    event.target.disabled = false;
-                    event.target.textContent = 'Try OCR';
-                });
+    <section class="tiles" aria-label="Library totals">
+        <div class="tile"><div class="label">Documents indexed</div><div class="value" id="total-books">–</div><div class="hint" id="books-hint">&nbsp;</div></div>
+        <div class="tile"><div class="label">Passages</div><div class="value" id="total-chunks">–</div><div class="hint">searchable pieces of text</div></div>
+        <div class="tile" id="emails-tile" hidden><div class="label">Emails</div><div class="value" id="total-emails">–</div><div class="hint">&nbsp;</div></div>
+        <div class="tile"><div class="label">Waiting</div><div class="value" id="pending">–</div><div class="hint">not indexed yet</div></div>
+        <button class="tile" id="thin-tile" title="Show these documents"><div class="label">Low text</div><div class="value" id="thin-books">–</div><div class="hint">indexed, little text found</div></button>
+        <button class="tile" id="failed-tile" title="Show these documents"><div class="label">Failed</div><div class="value" id="failed-count">–</div><div class="hint">could not be indexed</div></button>
+    </section>
+
+    <section class="panel panel-pad" id="now-panel" hidden>
+        <div class="now-head">
+            <strong id="now-title">Indexing</strong>
+            <span class="muted small" id="now-detail"></span>
+        </div>
+        <div class="bar"><div id="progress-fill"></div></div>
+        <div class="now-file" id="now-file"></div>
+        <dl class="facts" id="now-facts"></dl>
+    </section>
+
+    <section class="panel">
+        <div class="tabs" role="tablist">
+            <button class="tab" role="tab" id="tab-indexed" aria-selected="true" data-tab="indexed">Indexed<span class="count" id="tab-indexed-count"></span></button>
+            <button class="tab" role="tab" id="tab-failed" aria-selected="false" data-tab="failed">Failed<span class="count" id="tab-failed-count"></span></button>
+        </div>
+
+        <div id="indexed-view">
+            <div class="toolbar">
+                <input type="search" id="search-input" placeholder="Filter by title or folder" aria-label="Filter documents">
+                <label><input type="checkbox" id="thin-only"> Low text only</label>
+                <span class="result-count" id="result-count"></span>
+            </div>
+            <div class="table-wrap" id="books-table"><div class="empty">Loading documents…</div></div>
+            <div class="pager" id="pager" hidden>
+                <span class="result-count" id="pager-range"></span>
+                <span class="btns">
+                    <button class="btn small" id="prev-page">Previous</button>
+                    <span class="result-count" id="pager-page"></span>
+                    <button class="btn small" id="next-page">Next</button>
+                </span>
+            </div>
+        </div>
+
+        <div id="failed-view" hidden>
+            <div id="failed-list"><div class="empty">Loading…</div></div>
+        </div>
+    </section>
+</div>
+<div id="toasts" aria-live="polite"></div>
+
+<script>
+    const state = { page: 1, totalPages: 1, search: '', sort: 'name', dir: 'asc', thinOnly: false, tab: 'indexed', indexing: false };
+    const $ = id => document.getElementById(id);
+    const fmt = n => (n === undefined || n === null) ? '–' : Number(n).toLocaleString();
+
+    function esc(value) {
+        return String(value === undefined || value === null ? '' : value)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function toast(message) {
+        const el = document.createElement('div');
+        el.className = 'toast';
+        el.textContent = message;
+        $('toasts').appendChild(el);
+        setTimeout(() => el.remove(), 6000);
+    }
+
+    function ago(iso) {
+        const then = new Date(iso);
+        if (isNaN(then)) return '';
+        const mins = Math.round((Date.now() - then.getTime()) / 60000);
+        if (mins < 1) return 'just now';
+        if (mins < 60) return mins + ' min ago';
+        const hours = Math.round(mins / 60);
+        if (hours < 24) return hours + (hours === 1 ? ' hour ago' : ' hours ago');
+        return then.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+    }
+
+    function when(iso) {
+        const d = new Date(iso);
+        if (isNaN(d)) return '–';
+        return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) + ', ' +
+               d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    }
+
+    function getJSON(url, options) {
+        return fetch(url, options).then(r => r.json()).then(data => { $('offline-notice').hidden = true; return data; });
+    }
+
+    function splitPath(path) {
+        const i = path.lastIndexOf('/');
+        return i < 0 ? { name: path, folder: '' } : { name: path.slice(i + 1), folder: path.slice(0, i) };
+    }
+
+    function fileType(path) {
+        const i = path.lastIndexOf('.');
+        return i < 0 ? '' : path.slice(i + 1).toUpperCase();
+    }
+
+    /* ---------- Status ---------- */
+    const STAGE_LABELS = { loading: 'Reading the file', extracting: 'Extracting text', chunking: 'Splitting into passages', embedding: 'Preparing passages for search' };
+
+    function updateStatus() {
+        Promise.all([getJSON('/api/status'), getJSON('/api/pause-status')]).then(([data, pause]) => {
+            const details = data.details || {};
+            const active = Object.keys(STAGE_LABELS).includes(details.stage);
+            let mode = data.status || 'idle';
+            if (pause.paused) mode = 'paused';
+            else if (mode !== 'indexing' && active) mode = 'indexing';
+
+            const labels = { idle: 'Up to date, watching for changes', indexing: 'Indexing', paused: 'Paused', error: 'Error' };
+            $('status-pill').className = 'pill ' + (labels[mode] ? mode : 'idle');
+            $('status-text').textContent = labels[mode] || mode;
+            $('status-time').textContent = mode === 'idle' && data.timestamp ? 'Last activity ' + ago(data.timestamp) : '';
+
+            const wasIndexing = state.indexing;
+            state.indexing = mode === 'indexing';
+            $('pause-btn').hidden = mode !== 'indexing';
+            $('resume-btn').hidden = mode !== 'paused';
+
+            const showNow = mode === 'indexing' || mode === 'paused';
+            $('now-panel').hidden = !showNow;
+            if (showNow) renderNow(mode, data);
+            if (wasIndexing && !state.indexing) { updateStats(); loadBooks(); }
+        }).catch(() => { $('offline-notice').hidden = false; });
+    }
+
+    function renderNow(mode, data) {
+        const details = data.details || {};
+        const facts = [];
+        let percent = 0, title = mode === 'paused' ? 'Paused' : 'Indexing', detail = '';
+
+        if (details.progress) {
+            const parts = String(details.progress).split('/').map(n => parseInt(n, 10));
+            const current = parts[0] || 0, total = parts[1] || 0;
+            percent = total > 0 ? current / total * 100 : 0;
+            title += ' document ' + fmt(current) + ' of ' + fmt(total);
+            detail = fmt(Math.max(total - current, 0)) + ' to go';
+            facts.push(['Overall progress', Math.round(percent) + '% (' + fmt(current) + ' of ' + fmt(total) + ')']);
+        }
+        if (details.success !== undefined || details.failed !== undefined) {
+            facts.push(['This run', fmt(details.success || 0) + ' indexed, ' + fmt(details.failed || 0) + ' failed']);
+        }
+        if (details.stage) facts.push(['Stage', STAGE_LABELS[details.stage] || details.stage]);
+
+        const batch = new RegExp('Batch ([0-9]+)/([0-9]+)').exec(details.current_batch || '');
+        if (batch) {
+            const done = parseInt(batch[1], 10), all = parseInt(batch[2], 10);
+            const batchPercent = all > 0 ? done / all * 100 : 0;
+            facts.push(['This document', 'Batch ' + fmt(done) + ' of ' + fmt(all) + ' (' + Math.round(batchPercent) + '%)']);
+            if (!details.progress) percent = batchPercent;
+        } else if (details.current_batch) {
+            facts.push(['This document', String(details.current_batch)]);
+        }
+        if (details.total_pages) facts.push(['Pages', fmt(details.total_pages)]);
+        if (details.chunks_generated !== undefined && details.chunks_generated !== null) {
+            facts.push(['Passages so far', fmt(details.chunks_generated)]);
+        }
+        if (details.last_run) facts.push(['Last run', when(details.last_run)]);
+        if (details.indexed !== undefined) facts.push(['Files indexed', fmt(details.indexed)]);
+        if (state.lock && state.lock.exists) {
+            facts.push(['Index lock', 'Held by PID ' + (state.lock.pid || 'unknown') + ' for ' +
+                Math.round(state.lock.age_minutes || 0) + ' min' + (state.lock.stale ? ' (stale)' : '')]);
+        } else if (state.lock) {
+            facts.push(['Index lock', 'Not held']);
+        }
+        if (data.timestamp) facts.push(['Status updated', when(data.timestamp)]);
+
+        $('now-title').textContent = title;
+        $('now-detail').textContent = detail;
+        $('progress-fill').style.width = Math.min(percent, 100) + '%';
+        $('now-file').textContent = details.current_file || '';
+        $('now-facts').innerHTML = facts.map(f => '<div><dt>' + esc(f[0]) + '</dt><dd>' + esc(f[1]) + '</dd></div>').join('');
+    }
+
+    function updateLock() {
+        getJSON('/api/lock-status').then(lock => {
+            state.lock = lock;
+            const notice = $('lock-notice');
+            if (lock.exists && lock.stale) {
+                notice.hidden = false;
+                notice.textContent = 'The index is locked by a process that is no longer running (PID ' + (lock.pid || 'unknown') +
+                    ', ' + Math.round(lock.age_minutes || 0) + ' min old). Indexing may be stuck until the lock clears.';
+            } else {
+                notice.hidden = true;
             }
-        }
-        
-        function updateControlButtons() {
-            // Check pause status to determine which button to show
-            fetch('/api/pause-status')
-                .then(response => response.json())
-                .then(data => {
-                    const pauseBtn = document.getElementById('pause-btn');
-                    const resumeBtn = document.getElementById('resume-btn');
-                    
-                    // Check current indexing status
-                    fetch('/api/status')
-                        .then(response => response.json())
-                        .then(statusData => {
-                            if (statusData.status === 'indexing' || statusData.status === 'paused') {
-                                // Show controls
-                                if (data.paused) {
-                                    pauseBtn.style.display = 'none';
-                                    resumeBtn.style.display = 'inline-block';
-                                } else {
-                                    pauseBtn.style.display = 'inline-block';
-                                    resumeBtn.style.display = 'none';
-                                }
-                            } else {
-                                // Hide controls when not indexing
-                                pauseBtn.style.display = 'none';
-                                resumeBtn.style.display = 'none';
-                            }
-                        });
-                })
-                .catch(error => {
-                    console.error('Error checking pause status:', error);
-                });
-        }
-        
-        function pauseIndexing() {
-            fetch('/api/pause', { method: 'POST' })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.status === 'success') {
-                        updateControlButtons();
-                        updateStatus();
-                    } else {
-                        alert('Error pausing indexing: ' + data.message);
-                    }
-                })
-                .catch(error => {
-                    alert('Error pausing indexing: ' + error);
-                });
-        }
-        
-        function resumeIndexing() {
-            fetch('/api/resume', { method: 'POST' })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.status === 'success' || data.status === 'info') {
-                        updateControlButtons();
-                        updateStatus();
-                    } else {
-                        alert('Error resuming indexing: ' + data.message);
-                    }
-                })
-                .catch(error => {
-                    alert('Error resuming indexing: ' + error);
-                });
-        }
-        
-        // Initial load
-        updateStatus();
-        updateStats();
-        updateLockStatus();
-        loadBooks(1);
-        
-        // Add Enter key support for search
-        document.getElementById('search-input').addEventListener('keypress', function(event) {
-            if (event.key === 'Enter') {
-                event.preventDefault();
-                searchBooks();
-            }
+        }).catch(() => {});
+    }
+
+    /* ---------- Totals ---------- */
+    function updateStats() {
+        getJSON('/api/stats').then(stats => {
+            $('total-books').textContent = fmt(stats.total_books);
+            $('total-chunks').textContent = fmt(stats.total_chunks);
+            $('pending').textContent = fmt(stats.pending_pdfs);
+            $('failed-count').textContent = fmt(stats.failed_pdfs);
+            $('thin-books').textContent = fmt(stats.thin_books);
+            $('books-hint').textContent = stats.total_files ? 'of ' + fmt(stats.total_files) + ' files in the library' : ' ';
+            $('library-path').textContent = stats.library_path || '';
+            $('failed-tile').classList.toggle('bad', stats.failed_pdfs > 0);
+            $('thin-tile').classList.toggle('warn', stats.thin_books > 0);
+            $('emails-tile').hidden = !(stats.total_emails > 0);
+            $('total-emails').textContent = fmt(stats.total_emails);
+            $('tab-indexed-count').textContent = fmt(stats.total_books + (stats.total_emails || 0));
+            $('tab-failed-count').textContent = fmt(stats.failed_pdfs);
+        }).catch(() => { $('offline-notice').hidden = false; });
+    }
+
+    /* ---------- Indexed documents ---------- */
+    const COLUMNS = [
+        { key: 'name', label: 'Document' },
+        { key: 'type', label: 'Type' },
+        { key: 'pages', label: 'Pages with text', num: true },
+        { key: 'chunks', label: 'Passages', num: true },
+        { key: 'indexed_at', label: 'Indexed' },
+    ];
+
+    function loadBooks() {
+        const params = new URLSearchParams({ page: state.page, sort: state.sort, dir: state.dir });
+        if (state.search) params.set('search', state.search);
+        if (state.thinOnly) params.set('filter', 'thin');
+        getJSON('/api/books?' + params).then(renderBooks).catch(() => {
+            $('books-table').innerHTML = '<div class="empty">The document list could not be loaded.</div>';
         });
-        
-        // Auto-refresh
-        setInterval(updateStatus, 2000);
-        setInterval(updateStats, 5000);
-        setInterval(updateLockStatus, 5000);
-        
-        // Refresh book table if indexing
-        setInterval(() => {
-            fetch('/api/status')
-                .then(response => response.json())
-                .then(data => {
-                    if (data.status === 'indexing') {
-                        loadBooks(currentPage);
-                    }
-                });
-        }, 5000);
-    </script>
+    }
+
+    function renderBooks(data) {
+        state.totalPages = Math.max(data.total_pages, 1);
+        const filtered = state.search || state.thinOnly;
+        $('result-count').textContent = filtered ? fmt(data.total_books) + (data.total_books === 1 ? ' match' : ' matches') : '';
+
+        if (!data.books.length) {
+            $('books-table').innerHTML = '<div class="empty">' + (filtered ? 'No documents match this filter.' : 'Nothing has been indexed yet.') + '</div>';
+            $('pager').hidden = true;
+            return;
+        }
+
+        let html = '<table><thead><tr>';
+        COLUMNS.forEach(col => {
+            const arrow = state.sort === col.key ? (state.dir === 'asc' ? '▲' : '▼') : '';
+            html += '<th class="' + (col.num ? 'num' : '') + '"><button data-sort="' + col.key + '">' + col.label +
+                    ' <span class="arrow">' + arrow + '</span></button></th>';
+        });
+        html += '<th></th></tr></thead><tbody>';
+
+        data.books.forEach(book => {
+            const parts = splitPath(book.path);
+            const isPdf = book.type === 'PDF';
+            const pages = (isPdf || book.pages > 1) ? fmt(book.pages) : '–';
+            html += '<tr>' +
+                '<td><div class="doc-name">' + esc(parts.name) + '</div>' +
+                    (parts.folder ? '<div class="doc-folder">' + esc(parts.folder) + '</div>' : '') + '</td>' +
+                '<td><span class="tag">' + esc(book.type) + '</span></td>' +
+                '<td class="num">' + pages + '</td>' +
+                '<td class="num">' + fmt(book.chunks) + (book.thin ? ' <span class="tag warn" title="Far less text than a file of this size should have. It is probably a scan.">Low text</span>' : '') + '</td>' +
+                '<td class="nowrap muted">' + esc(when(book.indexed_at)) + '</td>' +
+                '<td class="actions">' + (book.thin ? '<button class="btn small" data-action="ocr" data-path="' + esc(book.path) + '">Run OCR</button>' : '') + '</td>' +
+                '</tr>';
+        });
+        html += '</tbody></table>';
+        $('books-table').innerHTML = html;
+
+        const first = (data.page - 1) * data.per_page + 1;
+        const last = Math.min(data.page * data.per_page, data.total_books);
+        $('pager').hidden = false;
+        $('pager-range').textContent = fmt(first) + '–' + fmt(last) + ' of ' + fmt(data.total_books);
+        $('pager-page').textContent = 'Page ' + fmt(data.page) + ' of ' + fmt(state.totalPages);
+        $('prev-page').disabled = data.page <= 1;
+        $('next-page').disabled = data.page >= state.totalPages;
+    }
+
+    /* ---------- Failed documents ---------- */
+    function loadFailed() {
+        getJSON('/api/books/failed').then(renderFailed).catch(() => {
+            $('failed-list').innerHTML = '<div class="empty">The failed list could not be loaded.</div>';
+        });
+    }
+
+    function renderFailed(failed) {
+        const entries = Object.entries(failed);
+        if (!entries.length) {
+            $('failed-list').innerHTML = '<div class="empty">No failed documents.</div>';
+            return;
+        }
+        const groups = {};
+        entries.forEach(([path, info]) => {
+            const reason = info.reason || 'Other error';
+            (groups[reason] = groups[reason] || { help: info.reason_help || '', items: [] }).items.push([path, info]);
+        });
+        const ordered = Object.entries(groups).sort((a, b) => b[1].items.length - a[1].items.length);
+
+        let html = '';
+        ordered.forEach(([reason, group]) => {
+            html += '<div class="group-head">' + esc(reason) + '<span class="count">' + fmt(group.items.length) + '</span></div>';
+            if (group.help) html += '<div class="group-help">' + esc(group.help) + '</div>';
+            html += '<div class="table-wrap"><table class="failed-table"><tbody>';
+            group.items.sort((a, b) => a[0].localeCompare(b[0])).forEach(([path, info]) => {
+                const parts = splitPath(path);
+                const skipped = info.error === 'Skipped by user';
+                const date = info.failed_at || info.skipped_at || info.cleaned_at;
+                html += '<tr>' +
+                    '<td><div class="doc-name">' + esc(parts.name) + '</div>' +
+                        (parts.folder ? '<div class="doc-folder">' + esc(parts.folder) + '</div>' : '') +
+                        '<div class="err" title="' + esc(info.error) + '">' + esc(String(info.error_short || info.error || '').slice(0, 160)) + '</div></td>' +
+                    '<td class="when nowrap muted">' + (date ? esc(when(date)) : '') + '</td>' +
+                    '<td class="actions">' +
+                        '<button class="btn small" data-action="retry" data-path="' + esc(path) + '">Retry</button>' +
+                        (skipped ? '' : '<button class="btn small" data-action="skip" data-path="' + esc(path) + '">Skip</button>') +
+                        (fileType(path) === 'PDF' ? '<button class="btn small" data-action="ocr" data-path="' + esc(path) + '">Run OCR</button>' : '') +
+                    '</td></tr>';
+            });
+            html += '</tbody></table></div>';
+        });
+        $('failed-list').innerHTML = html;
+    }
+
+    /* ---------- Actions ---------- */
+    function post(url, body) {
+        const options = { method: 'POST' };
+        if (body) { options.headers = { 'Content-Type': 'application/json' }; options.body = JSON.stringify(body); }
+        return getJSON(url, options);
+    }
+
+    function refreshLists() { updateStats(); loadFailed(); loadBooks(); }
+
+    function runAction(button) {
+        const path = button.dataset.path;
+        const name = splitPath(path).name;
+        const action = button.dataset.action;
+
+        if (action === 'retry') {
+            post('/api/retry/' + encodeURIComponent(path)).then(r => { toast(r.message || 'Retry requested.'); refreshLists(); })
+                .catch(e => toast('Retry failed: ' + e));
+        } else if (action === 'skip') {
+            if (!confirm('Skip "' + name + '"? It stays on the failed list and is not retried automatically.')) return;
+            post('/api/skip/' + encodeURIComponent(path)).then(r => { toast(r.message || 'Skipped.'); refreshLists(); })
+                .catch(e => toast('Skip failed: ' + e));
+        } else if (action === 'ocr') {
+            if (!confirm('Run OCR on "' + name + '"? This can take several minutes.')) return;
+            button.disabled = true;
+            button.textContent = 'Running OCR…';
+            post('/api/ocr', { book_name: path, book_path: '' }).then(r => {
+                if (r.status === 'success') toast('OCR finished for ' + name + '. It will be indexed again automatically.');
+                else if (r.status === 'skipped') toast(name + ' has already been through OCR.');
+                else toast('OCR failed for ' + name + ': ' + (r.error || 'unknown error'));
+                refreshLists();
+            }).catch(e => toast('OCR failed: ' + e)).finally(() => { button.disabled = false; button.textContent = 'Run OCR'; });
+        }
+    }
+
+    function showTab(tab) {
+        state.tab = tab;
+        $('tab-indexed').setAttribute('aria-selected', tab === 'indexed');
+        $('tab-failed').setAttribute('aria-selected', tab === 'failed');
+        $('indexed-view').hidden = tab !== 'indexed';
+        $('failed-view').hidden = tab !== 'failed';
+        if (tab === 'failed') loadFailed(); else loadBooks();
+    }
+
+    /* ---------- Wiring ---------- */
+    document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', () => showTab(tab.dataset.tab)));
+    $('failed-tile').addEventListener('click', () => showTab('failed'));
+    $('thin-tile').addEventListener('click', () => {
+        state.thinOnly = true; $('thin-only').checked = true; state.page = 1; showTab('indexed');
+    });
+    $('thin-only').addEventListener('change', e => { state.thinOnly = e.target.checked; state.page = 1; loadBooks(); });
+
+    let searchTimer;
+    $('search-input').addEventListener('input', e => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => { state.search = e.target.value.trim(); state.page = 1; loadBooks(); }, 250);
+    });
+    $('prev-page').addEventListener('click', () => { if (state.page > 1) { state.page--; loadBooks(); } });
+    $('next-page').addEventListener('click', () => { if (state.page < state.totalPages) { state.page++; loadBooks(); } });
+
+    document.addEventListener('click', e => {
+        const sortButton = e.target.closest('button[data-sort]');
+        if (sortButton) {
+            const key = sortButton.dataset.sort;
+            if (state.sort === key) state.dir = state.dir === 'asc' ? 'desc' : 'asc';
+            else { state.sort = key; state.dir = (key === 'name' || key === 'type') ? 'asc' : 'desc'; }
+            state.page = 1;
+            loadBooks();
+            return;
+        }
+        const actionButton = e.target.closest('button[data-action]');
+        if (actionButton) runAction(actionButton);
+    });
+
+    $('pause-btn').addEventListener('click', () => {
+        post('/api/pause').then(r => { if (r.status !== 'success') toast('Could not pause: ' + r.message); updateStatus(); })
+            .catch(e => toast('Could not pause: ' + e));
+    });
+    $('resume-btn').addEventListener('click', () => {
+        post('/api/resume').then(r => { if (r.status === 'error') toast('Could not resume: ' + r.message); updateStatus(); })
+            .catch(e => toast('Could not resume: ' + e));
+    });
+
+    // Links such as /#failed and /#low-text open straight on that view
+    if (location.hash === '#failed') showTab('failed');
+    else if (location.hash === '#low-text') $('thin-tile').click();
+    else loadBooks();
+    updateStatus(); updateStats(); updateLock();
+    setInterval(updateStatus, 2000);
+    setInterval(updateStats, 10000);
+    setInterval(updateLock, 5000);
+    setInterval(() => {
+        if (!state.indexing) return;
+        if (state.tab === 'indexed' && !state.search && !state.thinOnly) loadBooks();
+    }, 10000);
+</script>
 </body>
 </html>
 """
@@ -1120,7 +754,9 @@ def api_stats():
         'failed_pdfs': 0,
         'pending_pdfs': 0,
         'total_emails': 0,
-        'email_attachments': 0
+        'email_attachments': 0,
+        'thin_books': 0,
+        'library_path': BOOKS_DIR
     }
 
     # Count indexed books and emails separately
@@ -1136,21 +772,10 @@ def api_stats():
                     else:
                         stats['total_books'] += 1
                     stats['total_chunks'] += entry.get('chunks', 0)
+                    if is_thin(path, entry):
+                        stats['thin_books'] += 1
         except Exception as e:
             print(f"Error reading book index: {e}")
-
-    # Count email attachments from vector store metadata
-    try:
-        # Query vector store for email attachments
-        from ..core.shared_rag import RAGSystem
-        rag = RAGSystem(initialize=False)
-        if rag.vector_store:
-            # Get all documents with type='email_attachment'
-            results = rag.vector_store.get(where={"type": "email_attachment"})
-            if results and 'ids' in results:
-                stats['email_attachments'] = len(results['ids'])
-    except:
-        pass
 
     # Count failed PDFs
     if os.path.exists(FAILED_PDFS_FILE):
@@ -1189,10 +814,21 @@ def api_stats():
             stats['pending_pdfs'] = session_remaining
         else:
             # When idle, use file system calculation
-            pdf_files = glob.glob(os.path.join(BOOKS_DIR, "**/*.pdf"), recursive=True)
-            total_pdf_count = len(pdf_files)
-            stats['pending_pdfs'] = max(0, total_pdf_count - stats['total_books'] - stats['failed_pdfs'])
-            stats['total_pdfs'] = total_pdf_count
+            # When idle, compare the supported files on disk with both lists
+            known = set(load_json(INDEX_FILE)) | set(load_json(FAILED_PDFS_FILE))
+            total_files = 0
+            pending = 0
+            for root, dirs, files in os.walk(BOOKS_DIR):
+                dirs[:] = [d for d in dirs if not d.startswith('.')]
+                for name in files:
+                    # Skip hidden files and Office lock files (~$name.docx)
+                    if name.startswith(('.', '~$')) or not name.lower().endswith(SUPPORTED_EXTENSIONS):
+                        continue
+                    total_files += 1
+                    if os.path.relpath(os.path.join(root, name), BOOKS_DIR) not in known:
+                        pending += 1
+            stats['pending_pdfs'] = pending
+            stats['total_files'] = total_files
     except:
         pass
     
@@ -1243,7 +879,10 @@ def api_books():
     page = int(request.args.get('page', 1))
     per_page = 50
     search = request.args.get('search', '').lower()
-    
+    sort_key = request.args.get('sort', 'name')
+    descending = request.args.get('dir', 'asc') == 'desc'
+    thin_only = request.args.get('filter') == 'thin'
+
     books = []
     
     if os.path.exists(INDEX_FILE):
@@ -1258,9 +897,15 @@ def api_books():
                     if search and search not in book_name.lower() and search not in path.lower():
                         continue
                     
+                    thin = is_thin(path, info)
+                    if thin_only and not thin:
+                        continue
+
                     books.append({
                         'name': book_name,
                         'path': path,
+                        'type': os.path.splitext(path)[1].lstrip('.').upper(),
+                        'thin': thin,
                         'pages': info.get('pages', 0),
                         'chunks': info.get('chunks', 0),
                         'indexed_at': info.get('indexed_at', ''),
@@ -1269,12 +914,17 @@ def api_books():
         except:
             pass
     
-    # Sort by name
-    books.sort(key=lambda x: x['name'].lower())
+    if sort_key in ('pages', 'chunks'):
+        books.sort(key=lambda x: (x[sort_key] or 0, x['name'].lower()), reverse=descending)
+    elif sort_key in ('type', 'indexed_at'):
+        books.sort(key=lambda x: (x[sort_key] or '', x['name'].lower()), reverse=descending)
+    else:
+        books.sort(key=lambda x: (x['name'].lower(), x['path'].lower()), reverse=descending)
     
     # Pagination
     total_books = len(books)
     total_pages = math.ceil(total_books / per_page)
+    page = max(1, min(page, max(total_pages, 1)))
     start = (page - 1) * per_page
     end = start + per_page
     paginated_books = books[start:end]
@@ -1298,7 +948,13 @@ def api_failed_books():
                 failed_books = json.load(f)
         except:
             pass
-    
+
+    for details in failed_books.values():
+        if isinstance(details, dict):
+            error = str(details.get('error') or '')
+            details['reason'], details['reason_help'] = classify_failure(error)
+            details['error_short'] = shorten_error(error, details.get('full_path'))
+
     return jsonify(failed_books)
 
 @app.route('/api/retry/<path:book_name>', methods=['POST'])

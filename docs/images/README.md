@@ -1,26 +1,18 @@
 # Documentation Images
 
-This directory contains screenshots and images for the documentation.
+Screenshots used by the main `README.md`.
 
-## Web Monitor Dashboard Screenshot
+| File | Shows |
+|------|-------|
+| `web-monitor-dashboard.png` | Dashboard when idle: totals and the indexed documents list |
+| `web-monitor-indexing.png` | Dashboard while indexing: the progress panel with its details |
+| `web-monitor-failed.png` | Failed tab: documents grouped by reason |
 
-To add the web monitor dashboard screenshot:
+## Updating the screenshots
 
-1. Save the dashboard screenshot as `web-monitor-dashboard.png` in this directory
-2. The image will automatically be displayed in the main README.md
+Take them from a library of sample documents, not a personal one: the
+screenshots show file names and the library path.
 
-## Current Images Needed
-
-- [ ] `web-monitor-dashboard.png` - Main dashboard view showing:
-  - Indexing status (idle/indexing)
-  - Library statistics (total books, chunks)
-  - Lock status
-  - Search interface
-  - Document library table with books
-
-## Adding Screenshots on macOS
-
-To capture a screenshot on macOS:
-1. Open the web monitor at http://localhost:8888
-2. Press `Cmd + Shift + 4` and select the browser window
-3. Save as `web-monitor-dashboard.png` in this directory
+1. Open the web monitor at http://localhost:8888 (`/#failed` opens the Failed tab)
+2. Press `Cmd + Shift + 4`, then `Space`, and click the browser window
+3. Save over the matching file in this directory

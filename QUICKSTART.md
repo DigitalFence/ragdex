@@ -1937,10 +1937,12 @@ open http://localhost:8888
 ```
 
 The dashboard shows:
-- Indexing progress
-- Documents processed
-- Any errors
-- System status
+- **Status** at the top right: "Indexing", "Paused", or "Up to date, watching for changes"
+- **Totals**: documents indexed, passages, documents still waiting, low-text documents, and failures
+- **While indexing**: a progress panel with the current file, overall progress, stage, pages, passages so far, and a Pause button
+- **Indexed tab**: every indexed document; type in the filter box to narrow by title or folder, click a column heading to sort
+- **Low text**: PDFs that produced far less text than their size suggests, usually scans; use Run OCR on them
+- **Failed tab**: documents that could not be indexed, grouped by reason, with Retry, Skip and Run OCR
 
 ---
 
@@ -1984,8 +1986,8 @@ launchctl list | grep ragdex
 Open your browser and go to: http://localhost:8888
 
 **Expected result:**
-- You should see the Ragdex Web Monitor dashboard
-- It shows indexing status, document count, and statistics
+- You should see the "Ragdex Library" dashboard
+- It shows the indexing status at the top right, then the totals and the list of indexed documents
 
 ✅ **Success!** Web dashboard is accessible.
 
