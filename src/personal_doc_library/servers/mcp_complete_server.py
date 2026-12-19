@@ -804,7 +804,12 @@ Show:
         elif method == "tools/call":
             tool_name = params.get("name", "")
             arguments = params.get("arguments", {})
-            
+
+            # The indexer runs in another process; pick up books it has added
+            # since this server loaded the index.
+            if getattr(self, "rag", None) is not None:
+                self.rag.refresh_book_index_if_changed()
+
             if tool_name == "search":
                 # Check if RAG is ready, return error if not
                 error_response = self.ensure_rag_or_error()
@@ -826,7 +831,7 @@ Show:
 
                     for book_path in self.rag.book_index.keys():
                         if book_lower in book_path.lower():
-                            matching_books.append(os.path.basename(book_path))
+                            matching_books.append(book_path)
 
                     if not matching_books:
                         return {
@@ -835,12 +840,9 @@ Show:
                             }
                         }
 
-                    # If multiple matches, use the first one
-                    book_name = matching_books[0]
-
-                    # Search with book filter and optional folder filter
-                    all_results = self.rag.search(query, limit * 3, filter_type, synthesize, folder)
-                    results = [r for r in all_results if r.get('source', '').startswith(book_name)][:limit]
+                    # Restrict the search to the matching books inside the database
+                    results = self.rag.search(query, limit, filter_type, synthesize, folder,
+                                              rel_paths=matching_books)
                 else:
                     results = self.rag.search(query, limit, filter_type, synthesize, folder)
                 
