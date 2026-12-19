@@ -842,6 +842,26 @@ class SharedRAG:
             except:
                 return {}
         return {}
+
+    def refresh_book_index_if_changed(self):
+        """Reload the book index if another process (the indexer) rewrote it.
+
+        For read-only users such as the MCP server, which would otherwise keep
+        serving the index as it was when the server started.
+        """
+        try:
+            mtime = os.path.getmtime(self.index_file)
+        except OSError:
+            return False
+        if mtime == getattr(self, '_book_index_mtime', None):
+            return False
+        fresh = self.load_book_index()
+        if not fresh:
+            # Unreadable (e.g. caught mid-write): keep what we have, retry next call
+            return False
+        self.book_index = fresh
+        self._book_index_mtime = mtime
+        return True
     
     def save_book_index(self):
         """Save the book index to disk (thread-safe)"""
@@ -1859,7 +1879,7 @@ class SharedRAG:
         except Exception as e:
             logger.error(f"Error removing {rel_path}: {str(e)}")
     
-    def search(self, query, k=10, filter_type=None, synthesize=False, folder=None):
+    def search(self, query, k=10, filter_type=None, synthesize=False, folder=None, rel_paths=None):
         """Search the vector store with caching
 
         Args:
@@ -1868,6 +1888,7 @@ class SharedRAG:
             filter_type: Filter by content type (practice, energy_work, etc.)
             synthesize: Whether to synthesize results (deprecated, kept for compatibility)
             folder: Optional folder path to restrict search (e.g., "DigitalFence" or "DigitalFence/OU students resumes")
+            rel_paths: Optional list of book paths (keys of book_index) to restrict search to
 
         Returns:
             List of formatted search results
@@ -1876,7 +1897,7 @@ class SharedRAG:
             return []
 
         # Create cache key including folder
-        cache_key = f"{query}:{k}:{filter_type}:{folder}"
+        cache_key = f"{query}:{k}:{filter_type}:{folder}:{sorted(rel_paths) if rel_paths else None}"
 
         # Check cache
         if cache_key in self._search_cache:
@@ -1896,8 +1917,17 @@ class SharedRAG:
             search_kwargs = {"k": min(k_search, self.vectorstore._collection.count() or 1)}
 
             # Build filter conditions (only for type, not folder since ChromaDB doesn't support $contains)
+            conditions = []
             if filter_type:
-                search_kwargs["filter"] = {"type": filter_type}
+                conditions.append({"type": filter_type})
+            if rel_paths:
+                # Filter inside the database: post-filtering the global top-k
+                # returns nothing for a single book in a large library.
+                conditions.append({"rel_path": {"$in": list(rel_paths)}})
+            if len(conditions) == 1:
+                search_kwargs["filter"] = conditions[0]
+            elif conditions:
+                search_kwargs["filter"] = {"$and": conditions}
 
             results = self.vectorstore.similarity_search_with_score(
                 query, **search_kwargs

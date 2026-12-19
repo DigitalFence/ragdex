@@ -75,3 +75,14 @@ find_working_timeout() {
     done
     return 1
 }
+
+# Print the uv to use. On Apple Silicon an Intel uv (e.g. /usr/local/bin/uv
+# from an Intel Homebrew) runs under Rosetta, so prefer a native one.
+find_native_uv() {
+    local candidate
+    for candidate in /opt/homebrew/bin/uv "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" "$(command -v uv 2>/dev/null)"; do
+        [ -n "$candidate" ] && [ -x "$candidate" ] && is_native_executable "$candidate" \
+            && echo "$candidate" && return 0
+    done
+    return 1
+}
